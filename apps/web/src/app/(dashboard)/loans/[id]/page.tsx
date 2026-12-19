@@ -5,6 +5,7 @@ import { useParams, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api";
 import { useCapabilities } from "@/lib/capabilities";
+import { LoanAuditPanel } from "@/components/loan-audit-panel";
 import {
   WORKSPACE_TABS,
   parseTab,
@@ -176,11 +177,17 @@ function formatBytes(bytes: number | null | undefined) {
 
 export default function LoanDetailPage() {
   const { id } = useParams<{ id: string }>();
+  return <LoanDetailWorkspace key={id} id={id} />;
+}
+
+function LoanDetailWorkspace({ id }: { id: string }) {
   const searchParams = useSearchParams();
   const { toast } = useToast();
   const [loan, setLoan] = useState<Loan | null>(null);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
+  const [checklistStatus, setChecklistStatus] = useState<"loading" | "unavailable" | "ready">("loading");
+  const [timelineStatus, setTimelineStatus] = useState<"loading" | "unavailable" | "ready">("loading");
   const [integrity, setIntegrity] = useState<LoanIntegrity | null>(null);
   const [tasks, setTasks] = useState<LoanTask[]>([]);
   const [notes, setNotes] = useState<LoanNote[]>([]);
@@ -214,13 +221,27 @@ export default function LoanDetailPage() {
   }
 
   async function refreshChecklist() {
-    const data = await api.get<{ checklist: ChecklistItem[] }>(`/api/v1/loans/${id}/checklist`);
-    setChecklist(data.checklist);
+    setChecklistStatus("loading");
+    try {
+      const data = await api.get<{ checklist: ChecklistItem[] }>(`/api/v1/loans/${id}/checklist`);
+      setChecklist(data.checklist);
+      setChecklistStatus("ready");
+    } catch (error) {
+      setChecklistStatus("unavailable");
+      throw error;
+    }
   }
 
   async function refreshTimeline() {
-    const data = await api.get<{ events: TimelineEvent[] }>(`/api/v1/loans/${id}/timeline`);
-    setTimeline(data.events);
+    setTimelineStatus("loading");
+    try {
+      const data = await api.get<{ events: TimelineEvent[] }>(`/api/v1/loans/${id}/timeline`);
+      setTimeline(data.events);
+      setTimelineStatus("ready");
+    } catch (error) {
+      setTimelineStatus("unavailable");
+      throw error;
+    }
   }
 
   async function refreshIntegrity() {
@@ -318,7 +339,7 @@ export default function LoanDetailPage() {
 
   useEffect(() => {
     refreshLoan().catch((e) => setError(e.message));
-    refreshChecklist().catch((e) => setError(e.message));
+    refreshChecklist().catch(() => {});
     refreshTimeline().catch(() => {});
     refreshIntegrity().catch(() => {});
     refreshTasks().catch(() => {});
@@ -337,7 +358,7 @@ export default function LoanDetailPage() {
   function quickUpload() {
     setMoreOpen(false);
     setTab("checklist");
-    if (checklist.length === 0) return;
+    if (checklistStatus !== "ready" || checklist.length === 0) return;
     openUpload(checklist.find((c) => !c.uploaded) ?? checklist[0]);
   }
 
@@ -418,11 +439,11 @@ export default function LoanDetailPage() {
 
   const openTasks = tasks.filter((t) => !["complete", "canceled"].includes(t.status)).length;
   const overdueTasks = tasks.filter((t) => isTaskOverdue(t)).length;
-  const missingDocs = checklist.filter((c) => checklistRowState(c as any) === "missing").length;
+  const missingDocs = checklist.filter((c) => checklistRowState(c) === "missing").length;
   const txMissing = txLogMissingFields(loan as any);
   const tabCounts: Record<string, string> = {
-    checklist: `${checklist.filter((c) => checklistRowState(c as any) === "uploaded").length}/${checklist.length}`,
-    documents: String(checklist.filter((c) => c.uploaded).length),
+    checklist: checklistStatus === "ready" ? `${checklist.filter((c) => checklistRowState(c) === "uploaded").length}/${checklist.length}` : "",
+    documents: checklistStatus === "ready" ? String(checklist.filter((c) => c.uploaded).length) : "",
     tasks: openTasks ? String(openTasks) : "",
     "transaction-log": txMissing.length ? String(txMissing.length) : "",
     notes: notes.length ? String(notes.length) : "",
@@ -447,7 +468,13 @@ export default function LoanDetailPage() {
     {
       key: "status",
       header: "Status",
-      render: (i) => <Badge variant={i.isSigned ? "blue" : i.uploaded ? "green" : "gray"}>{i.isSigned ? "Signed" : i.uploaded ? "Uploaded" : "Missing"}</Badge>,
+      render: (i) => {
+        const state = checklistRowState(i);
+        if (state === "invalid") return <Badge variant="red">Invalid</Badge>;
+        if (state === "not_applicable") return <Badge variant="gray">Not applicable</Badge>;
+        if (state === "missing") return <Badge variant="gray">Missing</Badge>;
+        return <Badge variant={i.isSigned ? "blue" : "green"}>{i.isSigned ? "Signed" : "Recorded"}</Badge>;
+      },
     },
     {
       key: "file",
@@ -492,9 +519,6 @@ export default function LoanDetailPage() {
         <ScoreBadge score={loan.compliance_score} />
         <div className="ml-auto flex items-center gap-3">
           <span className="text-sm text-[var(--gray-500)]">Current: <strong className="text-[var(--gray-800)]">{formatStage(loan.status)}</strong></span>
-          {can("generateEvidencePackets") && (
-            <Link href={`/evidence-packets?type=loan&loanId=${loan.id}`} className="hidden text-sm font-semibold text-[var(--royal)] hover:underline lg:inline">Generate Loan Evidence Packet</Link>
-          )}
           {showAdvance && (
             <Button onClick={() => openGateReview(nextStage!)} loading={gateLoading} className="hidden lg:inline-flex">
               {gateLoading ? "Checking Gate…" : `Advance to ${formatStage(nextStage!)}`}
@@ -548,13 +572,24 @@ export default function LoanDetailPage() {
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <OverviewCard label="Compliance Score" value={`${loan.compliance_score}%`} tone={loan.compliance_score >= 80 ? "good" : loan.compliance_score >= 50 ? "warn" : "danger"} />
             <OverviewCard label="Integrity" value={integrity ? INTEGRITY_META[integrity.status].label : "—"} tone={integrity?.status === "clean" ? "good" : integrity?.status === "needs_attention" ? "warn" : "danger"} />
-            <OverviewCard label="Missing Documents" value={String(missingDocs)} tone={missingDocs ? "danger" : "good"} onClick={() => setTab("checklist")} />
+            <OverviewCard label="Missing Documents" value={checklistStatus === "ready" ? String(missingDocs) : "—"} tone={checklistStatus !== "ready" ? "neutral" : missingDocs ? "danger" : "good"} onClick={() => setTab("checklist")} />
             <OverviewCard label="Open Tasks" value={String(openTasks)} tone={openTasks ? "warn" : "good"} onClick={() => setTab("tasks")} />
             <OverviewCard label="Overdue Tasks" value={String(overdueTasks)} tone={overdueTasks ? "danger" : "good"} onClick={() => setTab("tasks")} />
             <OverviewCard label="Transaction Log" value={txMissing.length ? `${txMissing.length} missing` : "Complete"} tone={txMissing.length ? "warn" : "good"} onClick={() => setTab("transaction-log")} />
             <OverviewCard label="Stage Gate" value={formatStage(loan.status)} tone="neutral" onClick={() => setTab("stage-gate")} />
             <OverviewCard label="Closing Date" value={loan.closing_date || "—"} tone="neutral" />
           </div>
+
+          <LoanAuditPanel
+            loanId={loan.id}
+            checklist={checklistStatus === "ready" ? { status: "ready", data: checklist } : { status: checklistStatus }}
+            timeline={timelineStatus === "ready" ? { status: "ready", data: { count: timeline.length } } : { status: timelineStatus }}
+            canOpenPacket={can("viewEvidencePackets") && can("generateEvidencePackets")}
+            onChecklist={() => setTab("checklist")}
+            onTimeline={() => setTab("timeline")}
+            onRetryChecklist={() => void refreshChecklist().catch(() => {})}
+            onRetryTimeline={() => void refreshTimeline().catch(() => {})}
+          />
 
           {/* Next actions, blockers, warnings */}
           {integrity && (integrity.nextActions.length > 0 || integrity.blockers.length > 0 || integrity.warnings.length > 0) && (
@@ -609,7 +644,11 @@ export default function LoanDetailPage() {
         </div>
       )}
 
-      {tab === "checklist" && (
+      {(tab === "checklist" || tab === "documents") && checklistStatus !== "ready" && (
+        <ReviewSourceStatus label="documents" status={checklistStatus} onRetry={() => void refreshChecklist().catch(() => {})} />
+      )}
+
+      {tab === "checklist" && checklistStatus === "ready" && (
         <div className="space-y-3">
           <Card className="flex flex-wrap items-center gap-2">
             <input value={checklistSearch} onChange={(e) => setChecklistSearch(e.target.value)} placeholder="Search documents…" className="rounded-md border border-[var(--gray-300)] px-3 py-1.5 text-sm" />
@@ -629,7 +668,7 @@ export default function LoanDetailPage() {
         </div>
       )}
 
-      {tab === "documents" && (
+      {tab === "documents" && checklistStatus === "ready" && (
         <Card flush className="overflow-hidden">
           {checklist.filter((c) => c.documentId).length === 0 ? (
             <EmptyState icon={<span className="text-lg">📂</span>} title="No documents uploaded" description="Uploaded loan documents appear here with version and audit history." />
@@ -764,7 +803,11 @@ export default function LoanDetailPage() {
         <NotesTab notes={notes} canManage={can("manageLoanNotes")} onCreate={createNote} onDelete={deleteNote} />
       )}
 
-      {tab === "timeline" && (
+      {tab === "timeline" && timelineStatus !== "ready" && (
+        <ReviewSourceStatus label="audit history" status={timelineStatus} onRetry={() => void refreshTimeline().catch(() => {})} />
+      )}
+
+      {tab === "timeline" && timelineStatus === "ready" && (
         <div className="space-y-3">
           <div className="flex flex-wrap gap-2">
             {["all", "documents", "tasks", "stage", "notes", "evidence-packets", "audit"].map((f) => (
@@ -975,6 +1018,19 @@ const CARD_TONE: Record<string, string> = {
   danger: "var(--red)",
   neutral: "var(--gray-800)",
 };
+
+function ReviewSourceStatus({ label, status, onRetry }: { label: string; status: "loading" | "unavailable"; onRetry: () => void }) {
+  return (
+    <Card className="space-y-2">
+      {status === "loading" ? <p role="status">Loading {label}…</p> : (
+        <>
+          <p role="alert">Could not load {label}.</p>
+          <Button variant="secondary" size="sm" onClick={onRetry}>Retry {label}</Button>
+        </>
+      )}
+    </Card>
+  );
+}
 
 function OverviewCard({ label, value, tone, onClick }: { label: string; value: string; tone: "good" | "warn" | "danger" | "neutral"; onClick?: () => void }) {
   const inner = (
