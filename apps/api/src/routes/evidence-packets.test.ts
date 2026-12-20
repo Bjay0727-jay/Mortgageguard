@@ -12,6 +12,7 @@ const state = {
   packets: [] as any[],
   failedInserts: [] as any[],
   failRules: false,
+  pairedFixture: false,
 };
 
 function reset() {
@@ -20,6 +21,7 @@ function reset() {
   state.packets = [];
   state.failedInserts = [];
   state.failRules = false;
+  state.pairedFixture = false;
 }
 
 function makeSql() {
@@ -35,8 +37,15 @@ function makeSql() {
     }
     if (q.includes("FROM companies WHERE id = ?")) return [state.company];
     if (q.includes("FROM state_rules")) return [{ n: 1 }];
-    if (q.includes("FROM compliance_checks cc")) return [];
-    if (q.includes("FROM loan_documents")) return [];
+    if (q.includes("FROM compliance_checks cc")) return state.pairedFixture ? [{documentType:"disclosure", displayName:"Fictional required disclosure", isMandatory:true, pipelineStage:"processing", result:"pass"}] : [];
+    if (q.includes("FROM loan_documents")) {
+      if (!state.pairedFixture) return [];
+      const documents = [
+        { id: "demo-v2", documentType: "disclosure", fileName: "fictional-expired-v2.pdf", status: "expired", version: 2 },
+        { id: "demo-v1", documentType: "disclosure", fileName: "fictional-valid-v1.pdf", status: "uploaded", version: 1 },
+      ];
+      return q.includes("file_name") ? documents : documents.map(({ documentType, status }) => ({ documentType, status }));
+    }
     if (q.includes("FROM loan_tasks")) return [];
     if (q.includes("FROM loan_timeline")) return [];
     if (q.includes("FROM compliance_programs")) return [];
@@ -194,4 +203,44 @@ describe("evidence-packets — history / download / delete", () => {
     const dl = await app().request(`/api/v1/evidence-packets/${id}/download?format=json`, { headers: await json("read_only") }, env);
     expect(dl.status).toBe(404);
   });
+});
+
+it("keeps an expired required document blocking in both downloadable formats when inventory is excluded", async () => {
+  state.pairedFixture = true;
+  const env = createMockEnv();
+  // The shared R2 fixture exposes text but has an inert response stream.
+  // Stream the stored bytes here to exercise the actual download route.
+  const getExport = env.EXPORTS.get.bind(env.EXPORTS);
+  vi.spyOn(env.EXPORTS, "get").mockImplementation(async (key) => {
+    const entry = await getExport(key);
+    if (!entry) return null;
+    const bytes = new Uint8Array(await entry.arrayBuffer());
+    return Object.assign(entry, { body: new ReadableStream({ start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    } }) });
+  });
+  const a = app();
+  const vals = [];
+  for (const includeDocuments of [true, false]) {
+    const created = await a.request("/api/v1/evidence-packets/loan/loan-1", { method:"POST", headers: await json("company_admin"), body:JSON.stringify({includeDocuments,includeAuditTrail:false,includeRegulatorySources:true}) }, env);
+    expect(created.status).toBe(201);
+    const body = await created.json() as any;
+    const downloaded = await a.request(`/api/v1/evidence-packets/${body.record.id}/download?format=json`, {headers:await json("company_admin")}, env);
+    const html = await a.request(`/api/v1/evidence-packets/${body.record.id}/download?format=html`, {headers:await json("company_admin")}, env);
+    expect(downloaded.status).toBe(200);
+    expect(html.status).toBe(200);
+    const p = await downloaded.json() as any;
+    const h = await html.text();
+    const section = (key: string) => p.sections.find((o: any) => o.key===key);
+    expect(section("loan_summary").items[0]).toMatchObject({ id: "loan-1", loanNumber: "TX-1" });
+    expect(p.blockers.map((item: any) => item.code)).toEqual(["invalid_document", "loan_gate_blocked"]);
+    expect(h).toContain("Stage gate is blocked: Fictional required disclosure");
+    expect(h).toContain("<strong>Status:</strong> critical");
+    expect(h).toContain("TX-1");
+    expect(p.summary.status).toBe(body.packet.summary.status);
+    vals.push({includeDocuments, checklist:section("checklist").items[0].status, ready:section("stage_gate").items[0].canAdvance, overall:p.summary.status, blockers:p.summary.blockerCount, items:section("documents").items.length, htmlShowsDocument:h.includes("fictional-expired-v2.pdf"), htmlShowsInvalid:h.includes("invalid_document") || h.includes("invalid/rejected/expired")});
+  }
+  expect(vals[0]).toMatchObject({checklist:"invalid",ready:false,overall:"critical",items:2,htmlShowsDocument:true,htmlShowsInvalid:true});
+  expect(vals[1]).toMatchObject({checklist:"invalid",ready:false,overall:"critical",blockers:2,items:0,htmlShowsDocument:false,htmlShowsInvalid:true});
 });
