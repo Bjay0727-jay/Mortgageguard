@@ -7,16 +7,18 @@
     "deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "build:cloudflare": "opennextjs-cloudflare build"
   },
   "dependencies": {
     "@mortgageguard/shared": "workspace:*",
-    "next": "^15.1.0",
+    "next": "16.5.3",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@opennextjs/cloudflare": "^1.2.0",
+    "@cloudflare/workers-types": "5.20261110.1",
+    "@opennextjs/cloudflare": "1.21.2",
     "@tailwindcss/postcss": "^4.0.0",
     "@testing-library/jest-dom": "^6.6.0",
     "@testing-library/react": "^16.1.0",
@@ -25,9 +27,13 @@
     "@vitejs/plugin-react": "^4.3.0",
     "jsdom": "^25.0.0",
     "postcss": "^8.4.0",
+    "rclone.js": "0.6.6",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0",
-    "wrangler": "^4.0.0"
+    "wrangler": "4.160.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }

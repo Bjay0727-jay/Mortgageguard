@@ -18,7 +18,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -41,6 +41,13 @@ jobs:
       # Fail the build on schema/capability/idempotency drift before deploy.
       - name: Validate schema drift
         run: cd apps/api && npx tsx ../../scripts/validate-schema-drift.ts
+
+      # Build the exact Cloudflare artifact on PRs without credentials or deployment.
+      - name: Build Web for Cloudflare
+        if: github.event_name == 'pull_request'
+        run: pnpm --filter @mortgageguard/web build:cloudflare
+        env:
+          NEXT_PUBLIC_API_URL: http://127.0.0.1:8787
 
   # ─── Database Migration (only on main push) ───
   migrate:
@@ -85,7 +92,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: steps.check-secrets.outputs.has_secrets == 'true'
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -199,7 +206,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: steps.check-secrets.outputs.has_secrets == 'true'
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile

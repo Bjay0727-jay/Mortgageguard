@@ -7,7 +7,7 @@ A compliance-first CRM for mortgage brokers, lenders, and servicers. Dynamically
 | Layer | Technology |
 |-------|-----------|
 | API | Hono.js 4.6+ on Cloudflare Workers |
-| Frontend | Next.js 15 via OpenNext on Workers |
+| Frontend | Next.js 16 via OpenNext on Workers |
 | ORM | Drizzle ORM 0.36+ |
 | Database | Neon PostgreSQL (us-east-2, Postgres 16) |
 | Connection Pool | Cloudflare Hyperdrive |
@@ -16,6 +16,19 @@ A compliance-first CRM for mortgage brokers, lenders, and servicers. Dynamically
 | Queues | Cloudflare Queues |
 | Auth | JWT (jose) + KV sessions |
 | Validation | Zod 3.23+ |
+
+## Build the web Worker without deploying
+
+Use Node.js 22.12 or later and the workspace-pinned pnpm. From the repository root:
+
+```sh
+pnpm install --frozen-lockfile
+NEXT_PUBLIC_API_URL=http://127.0.0.1:8787 pnpm --filter @mortgageguard/web build:cloudflare
+```
+
+This writes the local OpenNext Worker artifact. It does not upload a Worker,
+require production credentials, or change the API or database. Pull-request CI
+runs the same build without publishing an artifact to Cloudflare.
 
 ## API Routes
 
