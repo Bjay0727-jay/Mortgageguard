@@ -171,7 +171,9 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
       const tx = deriveTransactionLogCompleteness(txInput);
 
       const citationMap = new Map<string, any>();
-      for (const ck of checks as any[]) if (ck.citation || ck.sourceUrl) { const k = `${ck.rule}`; if (!citationMap.has(k)) citationMap.set(k, { rule: ck.rule, citation: ck.citation ?? null, sourceUrl: ck.sourceUrl ?? null }); }
+      if (scope.includeRegulatorySources) {
+        for (const ck of checks as any[]) if (ck.citation || ck.sourceUrl) { const k = `${ck.rule}`; if (!citationMap.has(k)) citationMap.set(k, { rule: ck.rule, citation: ck.citation ?? null, sourceUrl: ck.sourceUrl ?? null }); }
+      }
 
       const payload = buildLoanEvidencePacket({
         meta: packetMeta(c, user, scope, company),

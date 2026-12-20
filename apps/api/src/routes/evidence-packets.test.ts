@@ -37,7 +37,7 @@ function makeSql() {
     }
     if (q.includes("FROM companies WHERE id = ?")) return [state.company];
     if (q.includes("FROM state_rules")) return [{ n: 1 }];
-    if (q.includes("FROM compliance_checks cc")) return state.pairedFixture ? [{documentType:"disclosure", displayName:"Fictional required disclosure", isMandatory:true, pipelineStage:"processing", result:"pass"}] : [];
+    if (q.includes("FROM compliance_checks cc")) return state.pairedFixture ? [{documentType:"disclosure", displayName:"Fictional required disclosure", isMandatory:true, pipelineStage:"processing", result:"pass", rule:"Synthetic rule", citation:"FIXTURE-CITATION-271"}] : [];
     if (q.includes("FROM loan_documents")) {
       if (!state.pairedFixture) return [];
       const documents = [
@@ -205,8 +205,7 @@ describe("evidence-packets — history / download / delete", () => {
   });
 });
 
-it("keeps an expired required document blocking in both downloadable formats when inventory is excluded", async () => {
-  state.pairedFixture = true;
+function createStreamingExportEnv() {
   const env = createMockEnv();
   // The shared R2 fixture exposes text but has an inert response stream.
   // Stream the stored bytes here to exercise the actual download route.
@@ -220,6 +219,12 @@ it("keeps an expired required document blocking in both downloadable formats whe
       controller.close();
     } }) });
   });
+  return env;
+}
+
+it("keeps an expired required document blocking in both downloadable formats when inventory is excluded", async () => {
+  state.pairedFixture = true;
+  const env = createStreamingExportEnv();
   const a = app();
   const vals = [];
   for (const includeDocuments of [true, false]) {
@@ -243,4 +248,36 @@ it("keeps an expired required document blocking in both downloadable formats whe
   }
   expect(vals[0]).toMatchObject({checklist:"invalid",ready:false,overall:"critical",items:2,htmlShowsDocument:true,htmlShowsInvalid:true});
   expect(vals[1]).toMatchObject({checklist:"invalid",ready:false,overall:"critical",blockers:2,items:0,htmlShowsDocument:false,htmlShowsInvalid:true});
+});
+
+
+it("honors the loan packet regulatory sources switch in downloaded JSON and HTML without changing blockers", async () => {
+  state.pairedFixture = true;
+  const env = createStreamingExportEnv();
+  const a = app();
+  const headers = await json("company_admin");
+  for (const includeRegulatorySources of [true, false]) {
+    const generated = await a.request("/api/v1/evidence-packets/loan/loan-1", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ includeRegulatorySources, includeDocuments: false, includeAuditTrail: false }),
+    }, env);
+    expect(generated.status).toBe(201);
+    const { record } = await generated.json() as any;
+    for (const format of ["json", "html"]) {
+      const download = await a.request(`/api/v1/evidence-packets/${record.id}/download?format=${format}`, { headers }, env);
+      expect(download.status).toBe(200);
+      const contents = await download.text();
+      expect(contents.includes("FIXTURE-CITATION-271")).toBe(includeRegulatorySources);
+      expect(contents).toContain("TX-1");
+      if (format === "json") {
+        const packet = JSON.parse(contents);
+        expect(packet.summary).toMatchObject({ status: "critical", blockerCount: 2 });
+        expect(packet.scope.includeRegulatorySources).toBe(includeRegulatorySources);
+      } else {
+        expect(contents).toContain("<strong>Status:</strong> critical");
+        expect(contents).toContain("Stage gate is blocked: Fictional required disclosure");
+      }
+    }
+  }
 });

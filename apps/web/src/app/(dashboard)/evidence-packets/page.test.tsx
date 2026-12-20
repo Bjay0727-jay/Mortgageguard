@@ -84,6 +84,19 @@ describe("Evidence packet loan selection", () => {
     expect(generate()).toBeEnabled();
   });
 
+  it("describes the loan export as a working summary and sends the chosen sources setting", async () => {
+    render(<EvidencePacketsPage />);
+    await screen.findByRole("option", { name: "OLD-101 — Fixture, Old" });
+    expect(screen.getByText(/Working evidence summary.*contains borrower details/)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Include document inventory" })).toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include regulatory sources" }));
+    fireEvent.click(generate());
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith(
+      "/api/v1/evidence-packets/loan/old",
+      expect.objectContaining({ includeRegulatorySources: false, includeDocuments: true }),
+    ));
+  });
+
   it("does not allow a stale linked response to change selection after navigation", async () => {
     let resolveLoan!: (value: { loan: typeof oldLoan }) => void;
     const get = mocks.get.getMockImplementation()!;

@@ -17,7 +17,7 @@ export interface PacketTypeDef {
 }
 
 export const PACKET_TYPES: PacketTypeDef[] = [
-  { key: "loan", label: "Loan Evidence Packet", description: "Everything an examiner needs for one loan file." },
+  { key: "loan", label: "Loan Evidence Packet", description: "Working evidence summary for one loan." },
   { key: "programs", label: "Program Evidence Packet", description: "Company compliance programs, evidence, and regulatory basis." },
   { key: "reporting", label: "Reporting Evidence Packet", description: "Reporting obligations, filing evidence, and transaction-log summary." },
   { key: "examination", label: "Examination Readiness Packet", description: "Full company exam-readiness across setup, programs, reports, and loans." },
