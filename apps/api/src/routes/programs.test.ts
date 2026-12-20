@@ -143,7 +143,16 @@ vi.mock("postgres", () => ({
     if (q.includes("UPDATE compliance_programs SET file_path = ?")) {
       const [file_path, version, id] = values;
       const p = state.programs.find((x) => x.id === id);
-      if (p) { p.file_path = file_path; p.version = version; p.document_status = "current"; p.status = "current"; p.last_reviewed_at = "2026-01-01"; p.next_review_due = "2027-01-01"; }
+      if (p) {
+        const now = Date.now();
+        p.file_path = file_path;
+        p.version = version;
+        p.document_status = "current";
+        p.status = "current";
+        p.last_reviewed_at = new Date(now).toISOString().slice(0, 10);
+        // A fresh review must be outside the upcoming-review window on any test date.
+        p.next_review_due = new Date(now + 365 * 86_400_000).toISOString().slice(0, 10);
+      }
       return p ? [p] : [];
     }
     if (q.includes("UPDATE compliance_programs SET last_reviewed_at = CURRENT_DATE")) {
