@@ -326,14 +326,17 @@ Capabilities: `viewEvidencePackets`, `generateEvidencePackets`, `downloadEvidenc
 
 ## Initial admin and invite-only onboarding
 
-MortgageGuard seeds one bootstrap administrator for first-time setup only:
+Running the schema installer does not create a company or an administrator. First-time
+setup requires an authorized operator to provision a named owner with a unique
+credential through an approved secure process for that environment. Do not reuse
+credentials across environments or put them in SQL, repository files, logs, or chat.
+Confirm the owner can sign in before using the normal invitation flow.
 
-- Email: `admin@mortgageguard.com`
-- Password: `MortgageGuard!2026`
-
-The seeded administrator is created with `must_change_password = true`, so the app forces a password change before normal dashboard use. Change this password before entering production loan, document, or compliance data.
-
-Public self-registration is disabled. New users join a company by invitation:
+On an existing installation, removing the old bootstrap from schema setup does not
+modify an existing account or its sessions. Verify the old bootstrap account through
+authorized administration, not a sign-in attempt. Before disabling a sole administrator,
+confirm that another named owner can sign in. Handle any required password rotation,
+session revocation, and audit review through the authorized administrator.
 
 1. Sign in as a company admin.
 2. Open **Users & Invites** from the Admin sidebar or user menu.
@@ -382,4 +385,6 @@ LOS integration is optional for MVP — connect one any time from `/integrations
 
 ### Resetting demo/setup data
 
-Re-running `scripts/db-setup.sql` is idempotent (all `CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` / guarded seeds), so it is safe to apply repeatedly. To reset demo state, truncate the company-scoped tables (loans, documents, compliance_programs, reporting_deadlines, user_invitations) for the demo company; the seeded admin and catalog rows can be re-seeded via the setup actions.
+The schema installer is meant to be repeatable. It does not reset users or
+credentials. For demos and automated tests, use a dedicated synthetic environment
+rather than resetting records in a shared installation.

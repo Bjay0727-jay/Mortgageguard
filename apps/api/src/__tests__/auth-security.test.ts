@@ -54,17 +54,17 @@ describe("change-password schema", () => {
   });
 });
 
-describe("seeded admin db-setup", () => {
+describe("recurring database schema setup", () => {
   const sql = readFileSync(resolve(__dirname, "../../../../scripts/db-setup.sql"), "utf8");
+  const executableSql = sql.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, "");
 
-  it("seeds the admin with must_change_password = true", () => {
-    // INSERT lists must_change_password and provides `true`.
-    expect(sql).toMatch(/INSERT INTO users[\s\S]*must_change_password[\s\S]*admin@mortgageguard\.com/);
-    expect(sql).toMatch(/admin@mortgageguard\.com[\s\S]*?true\s*\)/);
+  it("does not automatically create companies or users", () => {
+    const insertsIdentity = /\binsert\s+into\s+(?:"?public"?\s*\.\s*)?"?(?:users|companies)"?(?![\w"])/i;
+    expect(insertsIdentity.test(executableSql)).toBe(false);
   });
 
-  it("self-heals the seeded admin to force a password change", () => {
-    expect(sql).toMatch(/UPDATE users[\s\S]*must_change_password = true[\s\S]*admin@mortgageguard\.com/);
-    expect(sql).toMatch(/last_login_at IS NULL/);
+  it("does not rewrite user or company state on replay", () => {
+    const mutatesIdentity = /\b(?:update|delete\s+from|truncate(?:\s+table)?)\s+(?:"?public"?\s*\.\s*)?"?(?:users|companies)"?(?![\w"])/i;
+    expect(mutatesIdentity.test(executableSql)).toBe(false);
   });
 });

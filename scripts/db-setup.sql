@@ -650,43 +650,5 @@ CREATE INDEX IF NOT EXISTS idx_sync_history_system ON integration_sync_history(c
 
 CREATE INDEX IF NOT EXISTS idx_integrations_company ON integrations(company_id);
 
--- ─────────────────────────────────────────────────────
--- Initial Admin Account (onboarding seed)
---
--- Creates a default company + admin so the app is usable out of the box.
--- Idempotent: re-running never overwrites an existing company/user.
---
---   Email:    admin@mortgageguard.com
---   Password: MortgageGuard!2026
---
--- ⚠️  CHANGE THIS PASSWORD AFTER FIRST LOGIN. The password_hash below is a
---    PBKDF2-SHA256 (100k iterations — the max the Workers runtime supports)
---    hash in the format the API verifies. The admin is seeded with
---    must_change_password = true so the app forces a password change on first
---    login.
--- ─────────────────────────────────────────────────────
-INSERT INTO companies (id, name, license_states)
-VALUES ('00000000-0000-0000-0000-000000000001', 'MortgageGuard Demo', ARRAY['TX'])
-ON CONFLICT (id) DO NOTHING;
-
-INSERT INTO users (company_id, role, name, email, password_hash, must_change_password)
-VALUES (
-  '00000000-0000-0000-0000-000000000001',
-  'company_admin',
-  'Administrator',
-  'admin@mortgageguard.com',
-  'pbkdf2:e29ebb67e881e482108f57514ab3bb47:2931f5738d769f90ea1aead758b44e87222a218a73553d39fd628a83a79b6c4e',
-  true
-)
-ON CONFLICT (email) DO NOTHING;
-
--- Self-healing correction: if the seeded admin still has the bootstrap state
--- (never logged in) reset it to the known-good default hash and re-arm the
--- forced password change. Once the admin has logged in, this is a no-op, so a
--- password the admin set later is never clobbered. Idempotent.
-UPDATE users
-SET password_hash = 'pbkdf2:e29ebb67e881e482108f57514ab3bb47:2931f5738d769f90ea1aead758b44e87222a218a73553d39fd628a83a79b6c4e',
-    must_change_password = true
-WHERE email = 'admin@mortgageguard.com'
-  AND last_login_at IS NULL
-  AND password_hash <> 'pbkdf2:e29ebb67e881e482108f57514ab3bb47:2931f5738d769f90ea1aead758b44e87222a218a73553d39fd628a83a79b6c4e';
+-- Schema installation does not create users or change credentials.
+-- Provision an initial owner through the approved, per-environment onboarding process.
