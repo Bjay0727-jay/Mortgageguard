@@ -172,7 +172,7 @@ export default function EvidencePacketsPage() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Evidence Packets" description="Assemble examiner-ready evidence for loans, programs, reporting, and full examination readiness." />
+      <PageHeader title="Evidence Packets" description="Generate and review evidence summaries for loans, programs, reporting, and examination preparation." />
       {error && <div role="alert" className="rounded-md bg-[var(--red-pl)] p-3 text-sm text-[var(--red)]">{error}</div>}
 
       {canGeneratePackets && (
@@ -196,7 +196,7 @@ export default function EvidencePacketsPage() {
           data={packets}
           rowKey={(p) => p.id}
           caption="Evidence packet history"
-          emptyState={<EmptyState icon={<span className="text-lg">📦</span>} title="No evidence packets yet" description="Generate a packet above to start your examiner-ready history." />}
+          emptyState={<EmptyState icon={<span className="text-lg">📦</span>} title="No evidence packets yet" description="Generate a packet above to start your export history." />}
         />
       </Card>
 
@@ -247,6 +247,11 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
   return (
     <Card className="space-y-4">
       <h2 className="text-lg font-bold text-[var(--royal)]">Generate packet</h2>
+      {type === "loan" && (
+        <p className="text-sm text-[var(--gray-600)]">
+          Working evidence summary for one loan. It contains borrower details, not copies of the original loan documents.
+        </p>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         <Select label="Packet type" value={type} onChange={(e) => setType(e.target.value as PacketType)}>
           {PACKET_TYPES.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
@@ -282,7 +287,7 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
         )}
       </div>
       <div className="flex flex-wrap gap-4 text-sm text-[var(--gray-700)]">
-        {fields.includeDocuments && <Toggle label="Include documents" checked={form.includeDocuments !== false} onChange={(v) => set("includeDocuments", v)} />}
+        {fields.includeDocuments && <Toggle label="Include document inventory" checked={form.includeDocuments !== false} onChange={(v) => set("includeDocuments", v)} />}
         {fields.includeAuditTrail && <Toggle label="Include audit trail" checked={form.includeAuditTrail !== false} onChange={(v) => set("includeAuditTrail", v)} />}
         {fields.includeRegulatorySources && <Toggle label="Include regulatory sources" checked={form.includeRegulatorySources !== false} onChange={(v) => set("includeRegulatorySources", v)} />}
         {fields.includeReceipts && <Toggle label="Include receipts" checked={form.includeReceipts !== false} onChange={(v) => set("includeReceipts", v)} />}
