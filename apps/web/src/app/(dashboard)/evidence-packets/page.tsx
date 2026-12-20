@@ -50,6 +50,11 @@ interface LoanOption {
   borrower_first_name: string;
 }
 
+type ListState = "loading" | "ready" | "unavailable";
+type LinkedLoanState =
+  | { id: string; status: "unavailable" }
+  | { id: string; status: "ready"; loan: LoanOption };
+
 export default function EvidencePacketsPage() {
   const { can } = useCapabilities();
   const { toast } = useToast();
@@ -58,6 +63,14 @@ export default function EvidencePacketsPage() {
   const initialLoanId = searchParams.get("loanId") ?? undefined;
   const [packets, setPackets] = useState<PacketRow[]>([]);
   const [loans, setLoans] = useState<LoanOption[]>([]);
+  const [loanListState, setLoanListState] = useState<ListState>("loading");
+  const [linkedLoan, setLinkedLoan] = useState<LinkedLoanState | null>(null);
+  const [loanRetry, setLoanRetry] = useState(0);
+  const canGeneratePackets = can("generateEvidencePackets");
+  const listedLinkedLoan = loans.some((item) => item.id === initialLoanId);
+  const resolvedLink = linkedLoan?.id === initialLoanId ? linkedLoan : null;
+  const loanLinkState = !initialLoanId || listedLinkedLoan ? "ready" : resolvedLink?.status ?? "loading";
+  const loanOptions = !listedLinkedLoan && resolvedLink?.status === "ready" ? [resolvedLink.loan, ...loans] : loans;
   const [error, setError] = useState("");
   const [detail, setDetail] = useState<any | null>(null);
 
@@ -67,8 +80,37 @@ export default function EvidencePacketsPage() {
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    if (can("generateEvidencePackets")) api.get<{ loans: LoanOption[] }>("/api/v1/loans?limit=100").then((d) => setLoans(d.loans)).catch(() => {});
-  }, [can]);
+    if (!canGeneratePackets) return;
+    let current = true;
+    api.get<{ loans: LoanOption[] }>("/api/v1/loans?limit=100")
+      .then((d) => {
+        if (!current) return;
+        setLoans(d.loans);
+        setLoanListState("ready");
+      })
+      .catch(() => { if (current) setLoanListState("unavailable"); });
+    return () => { current = false; };
+  }, [canGeneratePackets, loanRetry]);
+
+  useEffect(() => {
+    if (!canGeneratePackets || !initialLoanId || listedLinkedLoan || loanListState === "loading") return;
+    let current = true;
+    api.get<{ loan: LoanOption }>(`/api/v1/loans/${encodeURIComponent(initialLoanId)}`)
+      .then(({ loan }) => {
+        if (!current) return;
+        setLinkedLoan(loan?.id === initialLoanId
+          ? { id: initialLoanId, status: "ready", loan }
+          : { id: initialLoanId, status: "unavailable" });
+      })
+      .catch(() => { if (current) setLinkedLoan({ id: initialLoanId, status: "unavailable" }); });
+    return () => { current = false; };
+  }, [canGeneratePackets, initialLoanId, listedLinkedLoan, loanListState, loanRetry]);
+
+  function retryLoans() {
+    setLoanListState("loading");
+    setLinkedLoan(null);
+    setLoanRetry((n) => n + 1);
+  }
 
   if (!can("viewEvidencePackets")) return <InsufficientPermission />;
 
@@ -133,7 +175,20 @@ export default function EvidencePacketsPage() {
       <PageHeader title="Evidence Packets" description="Assemble examiner-ready evidence for loans, programs, reporting, and full examination readiness." />
       {error && <div role="alert" className="rounded-md bg-[var(--red-pl)] p-3 text-sm text-[var(--red)]">{error}</div>}
 
-      {can("generateEvidencePackets") && <GeneratePanel loans={loans} initialType={initialType} initialLoanId={initialLoanId} onGenerated={load} onError={setError} toast={toast} />}
+      {canGeneratePackets && (
+        <GeneratePanel
+          key={JSON.stringify([initialType, initialLoanId])}
+          loans={loanOptions}
+          loanListState={loanListState}
+          loanLinkState={loanLinkState}
+          initialType={initialType}
+          initialLoanId={initialLoanId}
+          onRetryLoans={retryLoans}
+          onGenerated={load}
+          onError={setError}
+          toast={toast}
+        />
+      )}
 
       <Card flush className="overflow-hidden">
         <Table
@@ -150,17 +205,31 @@ export default function EvidencePacketsPage() {
   );
 }
 
-function GeneratePanel({ loans, initialType, initialLoanId, onGenerated, onError, toast }: { loans: LoanOption[]; initialType: PacketType; initialLoanId?: string; onGenerated: () => void; onError: (m: string) => void; toast: (o: any) => number }) {
+function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initialLoanId, onRetryLoans, onGenerated, onError, toast }: {
+  loans: LoanOption[];
+  loanListState: ListState;
+  loanLinkState: ListState;
+  initialType: PacketType;
+  initialLoanId?: string;
+  onRetryLoans: () => void;
+  onGenerated: () => void;
+  onError: (m: string) => void;
+  toast: (o: any) => number;
+}) {
   const [type, setType] = useState<PacketType>(initialType);
   const [form, setForm] = useState<GenerateForm>({ jurisdiction: "TX", loanId: initialLoanId });
   const [generating, setGenerating] = useState(false);
   const fields = packetTypeFields(type);
+  const selectedLoan = loans.find((item) => item.id === form.loanId);
+  const awaitingLinkedLoan = Boolean(initialLoanId && form.loanId === initialLoanId && !selectedLoan);
+  const ready = canGenerate(type, form) && (!fields.loanSelector || Boolean(selectedLoan));
 
   function set<K extends keyof GenerateForm>(key: K, value: GenerateForm[K]) {
     setForm((f) => ({ ...f, [key]: value }));
   }
 
   async function generate() {
+    if (!ready || generating) return;
     setGenerating(true);
     onError("");
     try {
@@ -183,10 +252,22 @@ function GeneratePanel({ loans, initialType, initialLoanId, onGenerated, onError
           {PACKET_TYPES.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
         </Select>
         {fields.loanSelector && (
-          <Select label="Loan" value={form.loanId || ""} onChange={(e) => set("loanId", e.target.value)}>
-            <option value="">Select a loan…</option>
-            {loans.map((l) => <option key={l.id} value={l.id}>{l.loan_number} — {l.borrower_last_name}, {l.borrower_first_name}</option>)}
-          </Select>
+          <div>
+            <Select
+              label="Loan"
+              value={selectedLoan?.id ?? ""}
+              hint={awaitingLinkedLoan && loanLinkState === "loading" ? "Loading the linked loan…" : undefined}
+              error={awaitingLinkedLoan && loanLinkState === "unavailable" ? "Could not load the linked loan. Retry or choose a loan from the list." : undefined}
+              onChange={(e) => set("loanId", e.target.value)}
+            >
+              <option value="">Select a loan…</option>
+              {loans.map((l) => <option key={l.id} value={l.id}>{l.loan_number || l.id} — {l.borrower_last_name}, {l.borrower_first_name}</option>)}
+            </Select>
+            {loanListState === "unavailable" && <p role="status" className="mt-1 text-sm text-[var(--gray-600)]">Could not load the recent loan list.</p>}
+            {(loanListState === "unavailable" || (awaitingLinkedLoan && loanLinkState === "unavailable")) && (
+              <Button variant="secondary" size="sm" className="mt-2" onClick={onRetryLoans}>Retry loan loading</Button>
+            )}
+          </div>
         )}
         {fields.jurisdiction && (
           <Select label="Jurisdiction" value={form.jurisdiction || "TX"} onChange={(e) => set("jurisdiction", e.target.value)}>
@@ -208,7 +289,7 @@ function GeneratePanel({ loans, initialType, initialLoanId, onGenerated, onError
         {fields.includeRecommendedPrograms && <Toggle label="Include recommended programs" checked={!!form.includeRecommendedPrograms} onChange={(v) => set("includeRecommendedPrograms", v)} />}
       </div>
       <div>
-        <Button onClick={generate} loading={generating} disabled={!canGenerate(type, form)}>Generate packet</Button>
+        <Button onClick={generate} loading={generating} disabled={!ready}>Generate packet</Button>
       </div>
     </Card>
   );
