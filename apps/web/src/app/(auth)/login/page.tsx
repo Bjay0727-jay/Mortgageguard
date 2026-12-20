@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/auth";
 import { Button, Input, authGradient } from "@/components/ui";
@@ -32,14 +33,15 @@ export default function LoginPage() {
   return (
     <div className="flex min-h-screen items-center justify-center px-4" style={{ background: authGradient }}>
       <div className="w-full max-w-[400px] rounded-[18px] bg-white px-10 py-11 shadow-[0_25px_50px_-12px_rgba(0,0,0,.25)]">
-        {/* Logo */}
-        <div className="mb-2 flex items-center justify-center gap-3">
-          <div className="flex h-[42px] w-[42px] items-center justify-center rounded-[10px] bg-[var(--grn)] text-base font-bold text-white">
-            MG
-          </div>
-          <span className="text-xl font-bold text-[var(--royal)]">MortgageGuard</span>
-        </div>
-        <p className="mb-8 text-center text-sm text-[var(--gray-400)]">Multi-state compliance CRM</p>
+        <Image
+          src="/brand/mortgage-guard-royal-blue.png"
+          alt="Mortgage Guard"
+          width={2172}
+          height={724}
+          unoptimized
+          className="mx-auto block h-auto w-full max-w-[300px]"
+        />
+        <p className="mb-8 text-center text-sm text-[var(--gray-500)]">Manage loans. Stay audit-ready.</p>
 
         <form onSubmit={handleSubmit} className="space-y-5">
           {error && (
