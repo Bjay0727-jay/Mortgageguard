@@ -132,7 +132,11 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
         JOIN required_documents rd ON rd.id = cc.required_document_id
         JOIN state_rules sr ON sr.id = cc.state_rule_id
         WHERE cc.loan_id = ${loanId} ORDER BY rd.weight DESC, rd.display_name`;
-      const documents = body.includeDocuments === false ? [] : await sql`SELECT id, document_type AS "documentType", file_name AS "fileName", status, uploaded_by AS "uploadedBy", uploaded_at AS "uploadedAt", version FROM loan_documents WHERE loan_id = ${loanId} ORDER BY uploaded_at DESC`;
+      // Inventory visibility is an export preference, not a readiness input.
+      // When hidden, fetch only the facts needed to classify the latest evidence.
+      const documents = scope.includeDocuments
+        ? await sql`SELECT id, document_type AS "documentType", file_name AS "fileName", status, uploaded_by AS "uploadedBy", uploaded_at AS "uploadedAt", version FROM loan_documents WHERE loan_id = ${loanId} ORDER BY uploaded_at DESC NULLS LAST, version DESC NULLS LAST, id DESC`
+        : await sql`SELECT document_type AS "documentType", status FROM loan_documents WHERE loan_id = ${loanId} ORDER BY uploaded_at DESC NULLS LAST, version DESC NULLS LAST, id DESC`;
       const tasks = await sql`SELECT id, title, task_type AS "type", status, due_at AS "dueAt" FROM loan_tasks WHERE loan_id = ${loanId} ORDER BY due_at NULLS LAST`;
       const timeline = body.includeAuditTrail === false ? [] : await sql`SELECT event_type AS "eventType", description, occurred_at AS "occurredAt", metadata FROM loan_timeline WHERE loan_id = ${loanId} ORDER BY occurred_at`;
 
@@ -180,7 +184,7 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
         },
         txLog: { complete: tx.complete, missingFields: tx.missingFields, status: tx.status },
         checklist,
-        documents: documents as any[],
+        documents: scope.includeDocuments ? documents as any[] : [],
         conditionalFlags: flags,
         gate,
         tasks: tasks as any[],
