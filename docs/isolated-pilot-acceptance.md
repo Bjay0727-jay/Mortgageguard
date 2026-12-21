@@ -4,6 +4,7 @@ This is an engineering release gate, not a claim that staging exists or that the
 
 ## Environment gate
 
+- Cana Ridge Technologies operates the service; use dedicated Mortgage Guard resources and fresh test accounts, not any Assure, CRM, or legacy Mortgage Guard resources.
 - Use a private web Worker and a separate API Worker. Record the web and API revisions, actual service targets, and exact allowed web origin. No fallback to the production API.
 - Use an empty, dedicated Postgres database with staging-only credentials through its own Hyperdrive configuration. Apply repository schema with stop-on-error and verify it before inserting fictional data. Do not copy or branch from production data.
 - Use dedicated document and export buckets, both KV namespaces, and both queues. Confirm the API actually consumes messages from the staging queue names. Compare exact identities with production before enabling migrations or writes. Stop on any collision, placeholder or unknown binding. Do not use the production deployment workflow to provision or deploy staging.
@@ -17,6 +18,12 @@ This is an engineering release gate, not a claim that staging exists or that the
 4. Reopen an older loan not in the default picker list from its direct link and verify the displayed selection, the requested loan, and the packet identifier agree. A failed lookup must not enable generation.
 5. Sign in as Brokerage B; confirm its pipeline and exports exclude Brokerage A. Verify ordinary application authorization also refuses opening or downloading those known A records under the B identity. Do not use any real records.
 6. Record served revisions, fixture identifiers, and separate PASS, FAIL, BLOCKED, or NOT RUN results. Remove test uploads/exports under the staging retention policy. Do not invite a real broker until authorized sign-in and tenant separation pass in the hosted environment.
+
+## Routing and export proof
+
+- Decide the browser API route at build time. A blank API base is not a same-origin mode: the shared API client and the original-document download currently fall back to localhost. If using same-origin routing, explicitly support it in both callers and prove the web Worker forwards API paths to the dedicated deployed staging API. If using separate origins, verify authenticated requests, preflight, and downloads through the actual private access policy.
+- Upload one fictional PDF, download the original under the authorized test identity and compare bytes with the uploaded fixture. Then use **Loan → Audit Review → Evidence Packets** to generate and download fresh JSON and HTML for the same loan. Verify file types, the loan identifier, authorization, and the inventory/citation controls in the two artifacts. Confirm browser requests use the intended staging origin, not localhost or the old API, and there is no unintended reuse of cached private binaries.
+- **Reports → Evidence Packet** is a separate JSON reporting workflow with its own permission and date-range scope. It is not evidence that the Audit Review path or its output controls work. Do not remove date-range reporting or broaden roles to make the walkthrough pass. Use working-summary wording, not a claim of examination readiness.
 
 ## Next product slice
 
