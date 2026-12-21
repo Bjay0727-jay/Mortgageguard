@@ -112,13 +112,23 @@ export default {
   // HTTP handler
   fetch: app.fetch,
 
-  // Queue consumer: compliance events
+  // Queue consumer: route by physical queue, never acknowledge unhandled work
   async queue(batch: MessageBatch<ComplianceEvent | AuditEvent>, env: Env): Promise<void> {
+    const legacy = env.ENVIRONMENT === "production" || env.ENVIRONMENT === "development";
+    const compliance = env.COMPLIANCE_QUEUE_NAME ?? (legacy ? "compliance-events" : "");
+    const audit = env.AUDIT_QUEUE_NAME ?? (legacy ? "audit-events" : "");
+    const staging = env.ENVIRONMENT === "staging";
+    const valid = compliance.length > 0 && audit.length > 0 && compliance !== audit &&
+      (!staging || (compliance.startsWith("mortgageguard-staging-") && audit.startsWith("mortgageguard-staging-")));
+    if (!valid || (batch.queue !== compliance && batch.queue !== audit)) {
+      // A rejected batch is retried by Cloudflare, then sent to its configured DLQ.
+      throw new Error(`[QUEUE ROUTING] No valid consumer mapping for ${batch.queue}`);
+    }
     for (const message of batch.messages) {
       try {
-        if (batch.queue === "compliance-events") {
+        if (batch.queue === compliance) {
           await processComplianceEvent(message.body as ComplianceEvent, env);
-        } else if (batch.queue === "audit-events") {
+        } else {
           await processAuditEvent(message.body as AuditEvent, env);
         }
         message.ack();

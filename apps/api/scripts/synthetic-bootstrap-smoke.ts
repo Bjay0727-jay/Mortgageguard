@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import postgres from "postgres";
 import worker from "../src/index";
-import type { Env } from "../src/env";
+import type { Env, ComplianceEvent, AuditEvent } from "../src/env";
 import { hashPassword } from "../src/lib/passwords";
 
 async function main() {
@@ -56,13 +56,19 @@ async function main() {
         put: async (key: string, value: string) => { entries.set(key, value); },
       };
     };
+    const complianceQueue = "mortgageguard-staging-compliance";
+    const auditQueue = "mortgageguard-staging-audit";
+    const complianceMessages: ComplianceEvent[] = [];
+    const auditMessages: AuditEvent[] = [];
     const env = {
       HYPERDRIVE: { connectionString: url.href },
       JWT_SECRET: randomBytes(32).toString("base64url"),
-      ENVIRONMENT: "development",
-      SESSIONS: kv(), CACHE: kv(),
-      COMPLIANCE_QUEUE: { send: async () => {} },
-      AUDIT_QUEUE: { send: async () => {} },
+      ENVIRONMENT: "staging",
+      COMPLIANCE_QUEUE_NAME: complianceQueue,
+      AUDIT_QUEUE_NAME: auditQueue,
+      SESSIONS: kv(), RULE_CACHE: kv(),
+      COMPLIANCE_QUEUE: { send: async (event: ComplianceEvent) => { complianceMessages.push(event); } },
+      AUDIT_QUEUE: { send: async (event: AuditEvent) => { auditMessages.push(event); } },
     } as unknown as Env;
     const request = (path: string, body?: object, token?: string) =>
       worker.fetch(new Request("http://localhost/api/v1" + path, {
@@ -81,6 +87,8 @@ async function main() {
       tokens.push(payload.token);
     }
 
+    const rules = await request("/setup/load-rules", { state: "TX" }, tokens[0]);
+    assert.equal(rules.status, 200);
     const created = await request("/loans", {
       loanNumber: "SYNTHETIC-001", borrowerFirstName: "Example", borrowerLastName: "Borrower",
       propertyAddress: "1 Fictional Lane", propertyCity: "Example City", propertyState: "TX", propertyZip: "00000",
@@ -96,7 +104,36 @@ async function main() {
     const list = await otherList.json() as { loans: unknown[] };
     assert.deepEqual(list.loans, []);
     assert.equal((await request("/auth/register", {})).status, 403);
-    console.log("PASS: blank schema, two named owner sign-ins, loan creation and isolation, invite-only registration.");
+    const compliance = complianceMessages.filter((message) => message.loanId === loan.id);
+    const audit = auditMessages.filter((message) => message.entityType === "loan" && message.entityId === loan.id);
+    assert.equal(compliance.length, 1);
+    assert.equal(audit.length, 1);
+
+    let acknowledged = 0;
+    let retried = 0;
+    const batch = (queue: string, body: ComplianceEvent | AuditEvent) => ({
+      queue, messages: [{ body, ack: () => { acknowledged++; }, retry: () => { retried++; } }],
+    }) as unknown as MessageBatch<ComplianceEvent | AuditEvent>;
+    await assert.rejects(worker.queue(batch("compliance-events", compliance[0]), env), /No valid consumer mapping/);
+    await assert.rejects(worker.queue(batch(complianceQueue, compliance[0]), { ...env, AUDIT_QUEUE_NAME: complianceQueue }), /No valid consumer mapping/);
+    await assert.rejects(worker.queue(batch(auditQueue, audit[0]), { ...env, AUDIT_QUEUE_NAME: undefined }), /No valid consumer mapping/);
+    assert.equal(acknowledged, 0);
+
+    await worker.queue(batch(complianceQueue, compliance[0]), env);
+    await worker.queue(batch(auditQueue, audit[0]), env);
+    assert.equal(acknowledged, 2);
+    assert.equal(retried, 0);
+    const [checks] = await sql`SELECT count(*)::int AS total FROM compliance_checks WHERE loan_id = ${loan.id}`;
+    const [loanCount] = await sql`SELECT docs_required FROM loans WHERE id = ${loan.id}`;
+    assert.ok(checks.total > 0, "Rule-derived checks must exist on the saved loan");
+    assert.equal(loanCount.docs_required, checks.total);
+    const [timeline] = await sql`SELECT
+      count(*) FILTER (WHERE event_type = 'loan_created')::int AS creation,
+      count(*) FILTER (WHERE event_type = 'loan.created')::int AS audit
+      FROM loan_timeline WHERE loan_id = ${loan.id}`;
+    assert.equal(timeline.creation, 1);
+    assert.equal(timeline.audit, 1);
+    console.log("PASS: fresh sign-in, brokerage separation, and same-loan compliance checks and audit history through staging queue names.");
   } finally {
     await sql.end();
   }
