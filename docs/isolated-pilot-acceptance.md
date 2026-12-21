@@ -10,10 +10,16 @@ This is an engineering release gate, not a claim that staging exists or that the
 - Use dedicated document and export buckets, both KV namespaces, and both queues. Confirm the API actually consumes messages from the staging queue names. Compare exact identities with production before enabling migrations or writes. Stop on any collision, placeholder or unknown binding. Do not use the production deployment workflow to provision or deploy staging.
 - Restrict ingress to authorized testers and block outbound email and live loan-system calls. Use synthetic sign-in accounts with distinct roles under two fictional brokerages. Never reuse or change live accounts.
 
+## Prepare the synthetic pilot
+
+1. After blank-schema install, verify no companies or users exist. The normal invite flow needs an existing administrator. Use an operator-approved bootstrap on the exact isolated database to provision a named synthetic owner and company for each fictional brokerage. Use unique credentials and the application’s established password handling. Never use shared defaults, copy a live account, or put credentials in test artifacts.
+2. Set the staging API’s `APP_BASE_URL` to the private staging **web** origin. From the owning test brokerage, create and accept a normal staff invite through the copied link, with email disabled. Verify the invitation points to the staging web origin and works only for the expected brokerage. Keep the token out of logs and screenshots.
+3. Use the normal Setup → Load Texas Rules action in staging for the **fictional** Texas loan. Confirm the rule-status response and that the checklist event was actually processed before interpreting any empty checklist. This is an engineering fixture, not a choice about the real broker’s pilot state or a proof of regulatory coverage.
+
 ## First hosted browser run
 
 1. Sign in as Brokerage A staff and create a fictional loan; capture its internal identifier. Reopen it from the pipeline and confirm it is the same record.
-2. Open the loan review. Use an expired required document and confirm the loan-specific checklist flags it. Verify that any existing transition gate blocks an ineligible move and that a permitted move is recorded in history once.
+2. Open the loan review with a missing required document. Upload a valid fictional PDF, reopen the exact loan and confirm the new document, then download and compare bytes. Verify any existing transition gate blocks an ineligible move and a permitted move is recorded in history once. For the expired-document packet regression, use a separately prepared expired-status metadata fixture in staging; the normal upload form creates an uploaded document, not an expired one.
 3. Generate fresh JSON/HTML evidence packets for the same loan with inventory on and off. Confirm the selected loan and readiness findings match; only the inventory changes. Confirm regulatory source inclusion follows the separate control. No packet is an eligibility determination.
 4. Reopen an older loan not in the default picker list from its direct link and verify the displayed selection, the requested loan, and the packet identifier agree. A failed lookup must not enable generation.
 5. Sign in as Brokerage B; confirm its pipeline and exports exclude Brokerage A. Verify ordinary application authorization also refuses opening or downloading those known A records under the B identity. Do not use any real records.
