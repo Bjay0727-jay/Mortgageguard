@@ -17,6 +17,9 @@ export interface Env {
   // Queues
   COMPLIANCE_QUEUE: Queue<ComplianceEvent>;
   AUDIT_QUEUE: Queue<AuditEvent>;
+  // Physical Cloudflare queue names, not binding labels. Both required outside legacy environments.
+  COMPLIANCE_QUEUE_NAME?: string;
+  AUDIT_QUEUE_NAME?: string;
 
   // Environment variables
   ENVIRONMENT: string;

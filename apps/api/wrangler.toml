@@ -86,3 +86,28 @@ bucket_name = "mortgageguard-exports-dev"
 name = "mortgageguard-api-staging"
 [env.staging.vars]
 ENVIRONMENT = "staging"
+COMPLIANCE_QUEUE_NAME = "mortgageguard-staging-compliance"
+AUDIT_QUEUE_NAME = "mortgageguard-staging-audit"
+
+# Provision these staging-only queues and their DLQs before deployment.
+[[env.staging.queues.producers]]
+queue = "mortgageguard-staging-compliance"
+binding = "COMPLIANCE_QUEUE"
+
+[[env.staging.queues.producers]]
+queue = "mortgageguard-staging-audit"
+binding = "AUDIT_QUEUE"
+
+[[env.staging.queues.consumers]]
+queue = "mortgageguard-staging-compliance"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "mortgageguard-staging-compliance-dlq"
+
+[[env.staging.queues.consumers]]
+queue = "mortgageguard-staging-audit"
+max_batch_size = 25
+max_batch_timeout = 10
+max_retries = 3
+dead_letter_queue = "mortgageguard-staging-audit-dlq"

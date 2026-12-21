@@ -451,7 +451,7 @@ CREATE TABLE IF NOT EXISTS reporting_deadlines (
   company_id UUID NOT NULL REFERENCES companies(id),
   report_type VARCHAR(100) NOT NULL,
   state_code VARCHAR(3),
-  quarter VARCHAR(6),
+  quarter VARCHAR(11),
   due_date DATE NOT NULL,
   status VARCHAR(20) NOT NULL DEFAULT 'upcoming',
   notes TEXT,
@@ -463,6 +463,18 @@ CREATE TABLE IF NOT EXISTS reporting_deadlines (
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Allow both Q1-2026 and Annual-2025; widen only legacy columns.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'reporting_deadlines'
+      AND column_name = 'quarter' AND character_maximum_length < 11
+  ) THEN
+    ALTER TABLE reporting_deadlines ALTER COLUMN quarter TYPE VARCHAR(11);
+  END IF;
+END $$;
 
 -- Add filing-evidence columns if missing (for existing deployments)
 ALTER TABLE reporting_deadlines ADD COLUMN IF NOT EXISTS filed_at TIMESTAMPTZ;

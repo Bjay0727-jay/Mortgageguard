@@ -468,7 +468,7 @@ export const reportingDeadlines = pgTable("reporting_deadlines", {
   companyId: uuid("company_id").notNull().references(() => companies.id),
   reportType: varchar("report_type", { length: 100 }).notNull(), // "RMLA", "SSSF", "financial_condition"
   stateCode: varchar("state_code", { length: 2 }),
-  quarter: varchar("quarter", { length: 10 }), // "Q1-2026", "Annual-2025"
+  quarter: varchar("quarter", { length: 11 }), // "Q1-2026", "Annual-2025"
   dueDate: date("due_date").notNull(),
   status: reportStatusEnum("status").default("upcoming").notNull(),
   filedAt: timestamp("filed_at"),
