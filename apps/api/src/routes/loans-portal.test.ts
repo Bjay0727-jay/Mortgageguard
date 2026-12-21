@@ -16,6 +16,8 @@ interface State {
   licenseStates: string[];
   rulesLoaded: boolean;
 }
+const ACTIVE_ASSIGNEE = "02b118d2-cad2-4ba7-9081-2c9097d07c61";
+const UNAVAILABLE_ASSIGNEE = "e05b8cc2-20d2-48f0-b29d-35af6a4d7f64";
 const state: State = { loans: [], rulesDocs: [], checks: [], docs: [], tasks: [], entityType: "broker", licenseStates: ["TX"], rulesLoaded: false };
 
 vi.mock("postgres", () => ({
@@ -28,6 +30,11 @@ vi.mock("postgres", () => ({
     if (q.includes("SELECT entity_type FROM companies")) return [{ entity_type: state.entityType }];
     if (q.includes("FROM state_rules WHERE state_code = ? AND is_active = true")) return [{ n: state.rulesLoaded ? 3 : 0 }];
     if (q.includes("SELECT id, name, role FROM users WHERE company_id")) return [{ id: "u-1", name: "Officer", role: "loan_originator" }];
+
+    if (q.includes("SELECT id FROM users WHERE company_id = ? AND is_active = true AND id = ANY(?::uuid[])")) {
+      const [companyId, requested] = values;
+      return companyId === "company-1" && requested.includes(ACTIVE_ASSIGNEE) ? [{ id: ACTIVE_ASSIGNEE }] : [];
+    }
 
     // loan_documents (DISTINCT ON ... checklist enrichment)
     if (q.includes("FROM loan_documents WHERE loan_id")) return state.docs;
@@ -144,6 +151,38 @@ describe("loan creation", () => {
   it("validates required fields", async () => {
     const res = await app().request("/api/v1/loans", { method: "POST", headers: await jsonHeaders("company_admin"), body: JSON.stringify({ ...validLoan, borrowerFirstName: "" }) }, createMockEnv());
     expect(res.status).toBe(400);
+  });
+
+  it("accepts active staff from the current brokerage for both loan assignments", async () => {
+    const res = await app().request("/api/v1/loans", {
+      method: "POST", headers: await jsonHeaders("company_admin"),
+      body: JSON.stringify({ ...validLoan, processorUserId: ACTIVE_ASSIGNEE, complianceOwnerUserId: ACTIVE_ASSIGNEE }),
+    }, createMockEnv());
+    expect(res.status).toBe(201);
+    expect(state.loans).toHaveLength(1);
+  });
+
+  it("does not save a loan when a selected assignee is not active in this brokerage", async () => {
+    const env = createMockEnv();
+    const res = await app().request("/api/v1/loans", {
+      method: "POST", headers: await jsonHeaders("company_admin"),
+      body: JSON.stringify({ ...validLoan, processorUserId: ACTIVE_ASSIGNEE, complianceOwnerUserId: UNAVAILABLE_ASSIGNEE }),
+    }, env);
+    expect(res.status).toBe(400);
+    expect(state.loans).toHaveLength(0);
+    expect((env.COMPLIANCE_QUEUE as any).messages).toHaveLength(0);
+  });
+
+  it("rejects unavailable staff when editing a loan without emitting writes", async () => {
+    state.loans = [{ id: "loan-1", company_id: "company-1", processor_user_id: ACTIVE_ASSIGNEE }];
+    const env = createMockEnv();
+    const res = await app().request("/api/v1/loans/loan-1", {
+      method: "PATCH", headers: await jsonHeaders("company_admin"),
+      body: JSON.stringify({ processorUserId: UNAVAILABLE_ASSIGNEE }),
+    }, env);
+    expect(res.status).toBe(400);
+    expect(state.loans[0].processor_user_id).toBe(ACTIVE_ASSIGNEE);
+    expect((env.AUDIT_QUEUE as any).messages).toHaveLength(0);
   });
 
   it("creates a loan, captures tx-log status, and queues checklist generation", async () => {
