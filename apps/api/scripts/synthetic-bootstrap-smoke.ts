@@ -1,0 +1,110 @@
+/**
+ * Local acceptance fixture only. Never use a database that has application
+ * tables. The loopback listener must be a disposable Postgres instance, not a
+ * tunnel. The script intentionally does not provision hosted users.
+ */
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import postgres from "postgres";
+import worker from "../src/index";
+import type { Env } from "../src/env";
+import { hashPassword } from "../src/lib/passwords";
+
+async function main() {
+  const input = process.env.MG_SYNTHETIC_DATABASE_URL;
+  if (!input) throw new Error("Set MG_SYNTHETIC_DATABASE_URL for a disposable loopback database");
+  const url = new URL(input);
+  if (!["postgres:", "postgresql:"].includes(url.protocol) ||
+      url.hostname !== "127.0.0.1" || !url.port || url.pathname !== "/mortgageguard_synthetic" ||
+      url.search || url.hash) throw new Error("Expected a direct connection to loopback mortgageguard_synthetic");
+
+  const sql = postgres(url.href, { max: 1, fetch_types: false });
+  try {
+    const schema = await readFile(new URL("../../../scripts/db-setup.sql", import.meta.url), "utf8");
+    const accounts = [
+      { company: "Fictional Cedar Brokerage", name: "Cedar Test Owner", email: "cedar-owner@example.invalid", password: randomBytes(30).toString("base64url") },
+      { company: "Fictional Elm Brokerage", name: "Elm Test Owner", email: "elm-owner@example.invalid", password: randomBytes(30).toString("base64url") },
+    ];
+    const companyIds = await sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(83277411)`;
+      const [target] = await tx`SELECT current_database() AS db,
+        (SELECT count(*)::int FROM pg_tables WHERE schemaname NOT IN ('information_schema', 'pg_catalog') AND schemaname NOT LIKE 'pg_%') AS tables`;
+      assert.equal(target.db, "mortgageguard_synthetic");
+      assert.equal(target.tables, 0, "Refusing to initialize a database with existing tables");
+      await tx.unsafe(schema);
+      const [blank] = await tx`SELECT (SELECT count(*)::int FROM users) AS users,
+        (SELECT count(*)::int FROM companies) AS companies`;
+      assert.equal(blank.users, 0);
+      assert.equal(blank.companies, 0);
+
+      const ids: string[] = [];
+      for (const a of accounts) {
+        const [company] = await tx`INSERT INTO companies (name) VALUES (${a.company}) RETURNING id`;
+        const hash = await hashPassword(a.password);
+        await tx`INSERT INTO users (company_id, name, email, role, password_hash)
+          VALUES (${company.id}, ${a.name}, ${a.email}, 'company_admin', ${hash})`;
+        ids.push(company.id);
+      }
+      return ids;
+    });
+
+    const kv = () => {
+      const entries = new Map<string, string>();
+      return {
+        get: async (key: string) => entries.get(key) ?? null,
+        put: async (key: string, value: string) => { entries.set(key, value); },
+      };
+    };
+    const env = {
+      HYPERDRIVE: { connectionString: url.href },
+      JWT_SECRET: randomBytes(32).toString("base64url"),
+      ENVIRONMENT: "development",
+      SESSIONS: kv(), CACHE: kv(),
+      COMPLIANCE_QUEUE: { send: async () => {} },
+      AUDIT_QUEUE: { send: async () => {} },
+    } as unknown as Env;
+    const request = (path: string, body?: object, token?: string) =>
+      worker.fetch(new Request("http://localhost/api/v1" + path, {
+        method: body ? "POST" : "GET",
+        headers: { ...(body && { "content-type": "application/json" }), ...(token && { authorization: `Bearer ${token}` }) },
+        ...(body && { body: JSON.stringify(body) }),
+      }), env);
+    const tokens: string[] = [];
+    for (const [i, a] of accounts.entries()) {
+      const response = await request("/auth/login", { email: a.email, password: a.password });
+      assert.equal(response.status, 200, "Named test owner must sign in");
+      const payload = await response.json() as { token: string; user: { companyId: string; role: string; name: string } };
+      assert.equal(payload.user.companyId, companyIds[i]);
+      assert.equal(payload.user.role, "company_admin");
+      assert.equal(payload.user.name, a.name);
+      tokens.push(payload.token);
+    }
+
+    const created = await request("/loans", {
+      loanNumber: "SYNTHETIC-001", borrowerFirstName: "Example", borrowerLastName: "Borrower",
+      propertyAddress: "1 Fictional Lane", propertyCity: "Example City", propertyState: "TX", propertyZip: "00000",
+      loanPurpose: "purchase", loanProduct: "conventional", loanType: "fixed", lienPosition: "first", occupancyType: "primary",
+    }, tokens[0]);
+    assert.equal(created.status, 201);
+    const { loan } = await created.json() as { loan: { id: string; company_id: string } };
+    assert.equal(loan.company_id, companyIds[0]);
+    assert.equal((await request(`/loans/${loan.id}`, undefined, tokens[0])).status, 200);
+    assert.equal((await request(`/loans/${loan.id}`, undefined, tokens[1])).status, 404);
+    const otherList = await request("/loans", undefined, tokens[1]);
+    assert.equal(otherList.status, 200);
+    const list = await otherList.json() as { loans: unknown[] };
+    assert.deepEqual(list.loans, []);
+    assert.equal((await request("/auth/register", {})).status, 403);
+    console.log("PASS: blank schema, two named owner sign-ins, loan creation and isolation, invite-only registration.");
+  } finally {
+    await sql.end();
+  }
+}
+
+main().then(() => process.exit(0), (error: unknown) => {
+  // Do not print a connection URL, SQL statement, or auth response.
+  console.error("Synthetic bootstrap smoke failed:", error instanceof assert.AssertionError ? error.message :
+    error instanceof Error && !process.env.MG_SYNTHETIC_DATABASE_URL ? error.message : "check the disposable database and test configuration");
+  process.exit(1);
+});
