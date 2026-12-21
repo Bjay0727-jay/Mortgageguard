@@ -55,21 +55,28 @@ export default function NewLoanWizard() {
   const { toast } = useToast();
   const { can } = useCapabilities();
   const [ctx, setCtx] = useState<LoanContext | null>(null);
+  const [contextError, setContextError] = useState(false);
+  const canCreateLoan = can("createLoan");
   const [form, setForm] = useState<Form>(INITIAL);
   const [step, setStep] = useState(0);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const loadCtx = useCallback(() => {
-    api.get<LoanContext>("/api/v1/loans/new/context")
-      .then((d) => { setCtx(d); setForm((f) => ({ ...f, propertyState: d.licensedStates[0] || "TX" })); })
-      .catch((e) => setError(e.message));
+  const loadCtx = useCallback(async () => {
+    setContextError(false);
+    try {
+      const data = await api.get<LoanContext>("/api/v1/loans/new/context");
+      setForm((form) => ({ ...form, propertyState: data.licensedStates[0] || form.propertyState }));
+      setCtx(data);
+    } catch {
+      setContextError(true);
+    }
   }, []);
-  useEffect(() => { loadCtx(); }, [loadCtx]);
+  useEffect(() => { if (canCreateLoan) void loadCtx(); }, [canCreateLoan, loadCtx]);
 
   const set = (k: keyof Form, v: string) => setForm((f) => ({ ...f, [k]: v }));
   const isTX = form.propertyState === "TX";
-  const rulesLoaded = ctx?.ruleLoadStatus?.[form.propertyState] ?? true;
+  const rulesLoaded = ctx?.ruleLoadStatus?.[form.propertyState];
 
   // Per-step required-field gating.
   const stepValid = useMemo(() => {
@@ -81,9 +88,21 @@ export default function NewLoanWizard() {
     }
   }, [step, form]);
 
-  if (!can("createLoan")) return <InsufficientPermission />;
+  if (!canCreateLoan) return <InsufficientPermission />;
+  if (!ctx) return (
+    <div className="space-y-4">
+      <PageHeader title="New loan" />
+      {contextError ? (
+        <div role="alert" className="flex items-center gap-3">
+          <p>Could not load intake settings.</p>
+          <Button variant="secondary" onClick={() => void loadCtx()}>Retry</Button>
+        </div>
+      ) : <p role="status">Loading intake settings…</p>}
+    </div>
+  );
 
   async function submit() {
+    if (saving) return;
     setError("");
     setSaving(true);
     try {
@@ -120,8 +139,8 @@ export default function NewLoanWizard() {
         complianceOwnerUserId: form.complianceOwnerUserId || undefined,
       };
       const { loan } = await api.post<{ loan: { id: string } }>("/api/v1/loans", payload);
-      toast({ variant: "success", title: "Loan created", description: `${form.loanNumber} added. Compliance checklist generated.` });
-      router.push(`/loans/${loan.id}`);
+      toast({ variant: "success", title: "Loan saved", description: `${form.loanNumber} was saved. Open Checklist to verify document requirements.` });
+      router.push(`/loans/${encodeURIComponent(loan.id)}`);
     } catch (e: any) {
       setError(e.message || "Failed to create loan");
       setSaving(false);
@@ -132,7 +151,7 @@ export default function NewLoanWizard() {
     <div className="space-y-6">
       <PageHeader
         title="New loan"
-        description="A guided intake that captures transaction-log fields and generates the compliance checklist."
+        description="Guided intake for borrower, property, loan and assignment details."
         actions={<Link href="/loans"><Button variant="ghost">← All loans</Button></Link>}
       />
 
@@ -190,8 +209,8 @@ export default function NewLoanWizard() {
               <option value="secondary">Secondary</option>
               <option value="investment">Investment</option>
             </Select>
-            {!rulesLoaded && (
-              <p className="rounded-lg bg-[var(--amb-pl)] px-3 py-2 text-xs text-[var(--amb)]">⚠️ Compliance rules aren&apos;t loaded for {form.propertyState}. The loan will still be created; load rules from <Link href="/setup?step=rules" className="font-semibold underline">Setup</Link> for a complete checklist.</p>
+            {rulesLoaded !== true && (
+              <p className="rounded-lg bg-[var(--amb-pl)] px-3 py-2 text-xs text-[var(--amb)]">⚠️ Compliance rules aren&apos;t confirmed for {form.propertyState}. You can save the loan, then review rules in <Link href="/setup?step=rules" className="font-semibold underline">Setup</Link>.</p>
             )}
           </div>
         )}
@@ -262,7 +281,7 @@ export default function NewLoanWizard() {
         {/* Step 5 — Review */}
         {step === 4 && (
           <div className="space-y-4">
-            <h3 className="text-sm font-semibold text-[var(--gray-900)]">Review &amp; generate checklist</h3>
+            <h3 className="text-sm font-semibold text-[var(--gray-900)]">Review and save</h3>
             <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
               {[
                 ["Loan #", form.loanNumber], ["Borrower", `${form.borrowerLastName}, ${form.borrowerFirstName}`],
@@ -285,11 +304,11 @@ export default function NewLoanWizard() {
                   <span className="text-xs text-[var(--gray-500)]">No special conditional disclosures triggered.</span>
                 ) : flagsFor(form, isTX).map((f) => <Badge key={f} variant="royal">{f}</Badge>)}
               </div>
-              <p className="mt-2 text-xs text-[var(--gray-500)]">The full federal + state checklist is generated on submit from the loaded rules.</p>
+              <p className="mt-2 text-xs text-[var(--gray-500)]">Saving creates the loan. The checklist is prepared separately from the rules that are available.</p>
             </div>
 
-            {!rulesLoaded && (
-              <p className="rounded-lg bg-[var(--amb-pl)] px-3 py-2 text-sm text-[var(--amb)]">⚠️ Rules for {form.propertyState} aren&apos;t loaded — the loan is created but the checklist will be sparse until you load them.</p>
+            {rulesLoaded !== true && (
+              <p className="rounded-lg bg-[var(--amb-pl)] px-3 py-2 text-sm text-[var(--amb)]">⚠️ Rules for {form.propertyState} aren&apos;t confirmed. Saving this loan does not confirm checklist completeness.</p>
             )}
           </div>
         )}

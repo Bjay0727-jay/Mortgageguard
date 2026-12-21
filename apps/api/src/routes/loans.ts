@@ -223,11 +223,28 @@ loanRoutes.get("/", async (c) => {
   });
 });
 
+function hasActiveLoanAssignees(
+  sql: ReturnType<typeof postgres>,
+  companyId: string,
+  processor?: string,
+  complianceOwner?: string,
+) {
+  const ids = [...new Set([processor, complianceOwner].flatMap((id) => id ? [id.toLowerCase()] : []))];
+  if (!ids.length) return true;
+  return sql<{ id: string }[]>`
+    SELECT id FROM users WHERE company_id = ${companyId} AND is_active = true AND id = ANY(${ids}::uuid[])
+  `.then((rows) => rows.length === ids.length);
+}
+
 // ─── POST /api/v1/loans — Create a new loan ───
 loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createLoanSchema), async (c) => {
   const user = c.get("user");
   const body = c.req.valid("json");
   const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+
+  if (!(await hasActiveLoanAssignees(sql, user.companyId, body.processorUserId, body.complianceOwnerUserId))) {
+    return c.json({ error: "Choose active staff from this brokerage for loan assignments." }, 400);
+  }
 
   const appDate = body.applicationDate || null;
   // Insert the loan with full transaction-log + portal fields.
@@ -635,6 +652,10 @@ loanRoutes.patch("/:id", requireCapability("updateLoan"), zValidator("json", upd
 
   const [existing] = await sql`SELECT * FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} AND is_deleted = false`;
   if (!existing) return c.json({ error: "Loan not found" }, 404);
+
+  if (!(await hasActiveLoanAssignees(sql, user.companyId, body.processorUserId, body.complianceOwnerUserId))) {
+    return c.json({ error: "Choose active staff from this brokerage for loan assignments." }, 400);
+  }
 
   const COL: Record<string, string> = {
     propertyState: "property_state", loanPurpose: "loan_purpose", texasCashoutType: "texas_cashout_type",
