@@ -20,3 +20,19 @@ export function loanQueueSummary({ id, docs_complete: complete, docs_required: r
   }
   return { state: "recorded", label: "No gaps recorded", action: "Review loan", href: loanPath } as const;
 }
+
+export const LOAN_QUEUE_PAGE_SIZE = 50;
+
+export function loanQueuePage(
+  { limit, offset, total }: { limit: number; offset: number; total: number },
+  rowCount: number,
+) {
+  const last = rowCount > 0 ? Math.min(total, offset + rowCount) : 0;
+  return {
+    first: last > 0 ? offset + 1 : 0,
+    last,
+    total,
+    previousOffset: offset > 0 ? Math.max(0, offset - limit) : null,
+    nextOffset: rowCount > 0 && offset + limit < total ? offset + limit : null,
+  };
+}

@@ -200,7 +200,7 @@ loanRoutes.get("/", async (c) => {
         OR l.borrower_first_name ILIKE ${'%' + search + '%'}
         OR l.property_address ILIKE ${'%' + search + '%'}
       )` : sql``}
-    ORDER BY l.created_at DESC
+    ORDER BY l.created_at DESC, l.id DESC
     LIMIT ${limit} OFFSET ${offset}
   `;
 

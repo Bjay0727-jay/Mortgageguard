@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loanQueueSummary } from "./loan-queue";
+import { loanQueuePage, loanQueueSummary } from "./loan-queue";
 
 describe("loan queue document guidance", () => {
   it("links to the correct loan checklist for recorded gaps", () => {
@@ -19,4 +19,19 @@ describe("loan queue document guidance", () => {
       });
     },
   );
+});
+
+describe("loan queue pages", () => {
+  it("makes the 51st loan reachable without searching", () => {
+    expect(loanQueuePage({ limit: 50, offset: 0, total: 51 }, 50)).toEqual({
+      first: 1, last: 50, total: 51, previousOffset: null, nextOffset: 50,
+    });
+    expect(loanQueuePage({ limit: 50, offset: 50, total: 51 }, 1)).toEqual({
+      first: 51, last: 51, total: 51, previousOffset: 0, nextOffset: null,
+    });
+  });
+  it("does not offer a next page for an empty or exactly full result", () => {
+    expect(loanQueuePage({ limit: 50, offset: 0, total: 0 }, 0).nextOffset).toBeNull();
+    expect(loanQueuePage({ limit: 50, offset: 0, total: 50 }, 50).nextOffset).toBeNull();
+  });
 });

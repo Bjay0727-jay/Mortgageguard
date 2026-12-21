@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { api } from "@/lib/api";
-import { loanQueueSummary } from "@/lib/loan-queue";
+import { LOAN_QUEUE_PAGE_SIZE, loanQueuePage, loanQueueSummary } from "@/lib/loan-queue";
 import { useCapabilities } from "@/lib/capabilities";
 import {
   Badge,
@@ -73,6 +73,7 @@ export default function LoansPage() {
   const [data, setData] = useState<LoansResponse | null>(null);
   const [search, setSearch] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
+  const [offset, setOffset] = useState(0);
   const [loadingLoans, setLoadingLoans] = useState(true);
   const latestRequest = useRef(0);
   const [statusFilter, setStatusFilter] = useState("");
@@ -90,20 +91,27 @@ export default function LoansPage() {
     setLoadingLoans(true);
     setError("");
     setData(null);
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ limit: String(LOAN_QUEUE_PAGE_SIZE), offset: String(offset) });
     if (submittedSearch) params.set("search", submittedSearch);
     if (statusFilter) params.set("status", statusFilter);
     if (stateFilter) params.set("state", stateFilter);
     const qs = params.toString();
     try {
       const response = await api.get<LoansResponse>(`/api/v1/loans${qs ? `?${qs}` : ""}`);
-      if (request === latestRequest.current) setData(response);
+      if (request !== latestRequest.current) return;
+      // If the result set shrank since the last page, return to the current last page.
+      if (offset > 0 && offset >= response.pagination.total) {
+        const lastPage = Math.floor(Math.max(0, response.pagination.total - 1) / LOAN_QUEUE_PAGE_SIZE);
+        setOffset(lastPage * LOAN_QUEUE_PAGE_SIZE);
+        return;
+      }
+      setData(response);
     } catch {
       if (request === latestRequest.current) setError("Could not load loans.");
     } finally {
       if (request === latestRequest.current) setLoadingLoans(false);
     }
-  }, [submittedSearch, statusFilter, stateFilter]);
+  }, [submittedSearch, statusFilter, stateFilter, offset]);
 
   useEffect(() => {
     void loadLoans();
@@ -138,6 +146,8 @@ export default function LoansPage() {
 
   const fmt = (n: string | number) =>
     new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(Number(n));
+
+  const pagination = data ? loanQueuePage(data.pagination, data.loans.length) : null;
 
   const columns: Column<Loan>[] = [
     {
@@ -195,8 +205,11 @@ export default function LoansPage() {
           onSubmit={(e) => {
             e.preventDefault();
             const query = search.trim();
-            if (query === submittedSearch) void loadLoans();
-            else setSubmittedSearch(query);
+            if (query === submittedSearch && offset === 0) void loadLoans();
+            else {
+              setOffset(0);
+              setSubmittedSearch(query);
+            }
           }}
           className="flex gap-2"
         >
@@ -210,7 +223,7 @@ export default function LoansPage() {
           />
           <Button type="submit">Search</Button>
         </form>
-        <Select aria-label="Filter by stage" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-auto">
+        <Select aria-label="Filter by stage" value={statusFilter} onChange={(e) => { setOffset(0); setStatusFilter(e.target.value); }} className="w-auto">
           <option value="">All Stages</option>
           <option value="application">Application</option>
           <option value="processing">Processing</option>
@@ -218,7 +231,7 @@ export default function LoansPage() {
           <option value="closing">Closing</option>
           <option value="post_close">Post-Close</option>
         </Select>
-        <Select aria-label="Filter by state" value={stateFilter} onChange={(e) => setStateFilter(e.target.value)} className="w-auto">
+        <Select aria-label="Filter by state" value={stateFilter} onChange={(e) => { setOffset(0); setStateFilter(e.target.value); }} className="w-auto">
           <option value="">All States</option>
           <option value="TX">Texas</option>
           <option value="CA">California</option>
@@ -253,6 +266,17 @@ export default function LoansPage() {
           }
         />
       </Card>}
+      {pagination && pagination.last > 0 && (
+        <nav aria-label="Loan queue pages" className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm text-[var(--gray-500)]" aria-live="polite">
+            Showing {pagination.first}–{pagination.last} of {pagination.total} loans
+          </p>
+          <div className="flex gap-2">
+            <Button variant="secondary" disabled={pagination.previousOffset === null} onClick={() => setOffset(pagination.previousOffset ?? 0)}>Previous</Button>
+            <Button variant="secondary" disabled={pagination.nextOffset === null} onClick={() => setOffset(pagination.nextOffset ?? offset)}>Next</Button>
+          </div>
+        </nav>
+      )}
 
       {/* ── New Loan Modal ── */}
       <Modal
