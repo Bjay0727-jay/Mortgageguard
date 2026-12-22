@@ -14,8 +14,8 @@ import {
   filterTasks,
   isTaskOverdue,
   checklistRowState,
-  deriveTxLogFields,
-  txLogMissingFields,
+  summarizeTransactionLog,
+  type TxLogReview,
   validateNote,
   timelineCategory,
   nextActionTab,
@@ -190,6 +190,7 @@ function LoanDetailWorkspace({ id }: { id: string }) {
   const [checklistStatus, setChecklistStatus] = useState<"loading" | "unavailable" | "ready">("loading");
   const [timelineStatus, setTimelineStatus] = useState<"loading" | "unavailable" | "ready">("loading");
   const [integrity, setIntegrity] = useState<LoanIntegrity | null>(null);
+  const [txReview, setTxReview] = useState<TxLogReview>({ status: "loading" });
   const [tasks, setTasks] = useState<LoanTask[]>([]);
   const [notes, setNotes] = useState<LoanNote[]>([]);
   const [tab, setTab] = useState<WorkspaceTab>(parseTab(searchParams.get("tab")));
@@ -246,8 +247,17 @@ function LoanDetailWorkspace({ id }: { id: string }) {
   }
 
   async function refreshIntegrity() {
-    const data = await api.get<{ integrity: LoanIntegrity }>(`/api/v1/loans/${id}/integrity`);
-    setIntegrity(data.integrity);
+    setTxReview({ status: "loading" });
+    try {
+      const data = await api.get<{ integrity: LoanIntegrity; transactionLog?: { missingFields: string[]; status: string } }>(`/api/v1/loans/${id}/integrity`);
+      setIntegrity(data.integrity);
+      setTxReview(Array.isArray(data.transactionLog?.missingFields)
+        ? { status: "ready", missingFields: data.transactionLog.missingFields, overdue: data.transactionLog.status === "overdue" }
+        : { status: "unavailable" });
+    } catch (error) {
+      setTxReview({ status: "unavailable" });
+      throw error;
+    }
   }
 
   async function refreshTasks() {
@@ -440,12 +450,13 @@ function LoanDetailWorkspace({ id }: { id: string }) {
   const openTasks = tasks.filter((t) => !["complete", "canceled"].includes(t.status)).length;
   const overdueTasks = tasks.filter((t) => isTaskOverdue(t)).length;
   const missingDocs = checklist.filter((c) => checklistRowState(c) === "missing").length;
-  const txMissing = txLogMissingFields(loan as any);
+  const txSummary = summarizeTransactionLog(loan, txReview);
+  const txRequiredCount = txSummary.requiredCount;
   const tabCounts: Record<string, string> = {
     checklist: checklistStatus === "ready" ? `${checklist.filter((c) => checklistRowState(c) === "uploaded").length}/${checklist.length}` : "",
     documents: checklistStatus === "ready" ? String(checklist.filter((c) => c.uploaded).length) : "",
     tasks: openTasks ? String(openTasks) : "",
-    "transaction-log": txMissing.length ? String(txMissing.length) : "",
+    "transaction-log": txRequiredCount ? String(txRequiredCount) : "",
     notes: notes.length ? String(notes.length) : "",
   };
   const tabs = WORKSPACE_TABS.map((t) => ({ id: t.id, label: tabCounts[t.id] ? `${t.label} (${tabCounts[t.id]})` : t.label }));
@@ -575,7 +586,8 @@ function LoanDetailWorkspace({ id }: { id: string }) {
             <OverviewCard label="Missing Documents" value={checklistStatus === "ready" ? String(missingDocs) : "—"} tone={checklistStatus !== "ready" ? "neutral" : missingDocs ? "danger" : "good"} onClick={() => setTab("checklist")} />
             <OverviewCard label="Open Tasks" value={String(openTasks)} tone={openTasks ? "warn" : "good"} onClick={() => setTab("tasks")} />
             <OverviewCard label="Overdue Tasks" value={String(overdueTasks)} tone={overdueTasks ? "danger" : "good"} onClick={() => setTab("tasks")} />
-            <OverviewCard label="Transaction Log" value={txMissing.length ? `${txMissing.length} missing` : "Complete"} tone={txMissing.length ? "warn" : "good"} onClick={() => setTab("transaction-log")} />
+            <OverviewCard label="Transaction Log" value={txRequiredCount === null ? "Not confirmed" : txRequiredCount ? `${txRequiredCount} required missing` : txSummary.overdue ? "Overdue" : "Complete"}
+              tone={txRequiredCount === null ? "neutral" : txRequiredCount || txSummary.overdue ? "warn" : "good"} onClick={() => setTab("transaction-log")} />
             <OverviewCard label="Stage Gate" value={formatStage(loan.status)} tone="neutral" onClick={() => setTab("stage-gate")} />
             <OverviewCard label="Closing Date" value={loan.closing_date || "—"} tone="neutral" />
           </div>
@@ -741,19 +753,25 @@ function LoanDetailWorkspace({ id }: { id: string }) {
 
       {tab === "transaction-log" && (
         <div className="space-y-3">
-          {txMissing.length > 0 && (
-            <div role="status" className="rounded-md bg-[var(--amb-pl)] p-3 text-sm text-[var(--amb)]">
-              {txMissing.length} required transaction-log field(s) missing — these will appear as warnings on the Texas transaction-log export.
+          {txReview.status !== "ready" && <ReviewSourceStatus label="transaction-log status" status={txReview.status} onRetry={() => void refreshIntegrity().catch(() => {})} />}
+          {txReview.status === "ready" && (
+            <div role="status" className="rounded-md bg-[var(--gray-100)] p-3 text-sm text-[var(--gray-800)]">
+              {txRequiredCount
+                ? `${txRequiredCount} required transaction-log field${txRequiredCount === 1 ? " is" : "s are"} missing.`
+                : "No required transaction-log fields are missing."}
+              {txSummary.overdue && " The transaction-log entry is overdue."}
+              {!!txSummary.additionalBlankCount && ` ${txSummary.additionalBlankCount} additional displayed field${txSummary.additionalBlankCount === 1 ? " is" : "s are"} blank.`}
             </div>
           )}
           <Card className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {deriveTxLogFields(loan as any).map((f) => (
+            {txSummary.fields.map((f) => (
               <div key={f.key} className="flex items-start justify-between gap-2">
                 <div>
                   <p className="text-xs text-[var(--gray-500)]">{f.label}{f.conditional ? " (if applicable)" : ""}</p>
                   <p className="text-sm font-medium text-[var(--gray-900)]">{f.value || "—"}</p>
                 </div>
-                {!f.present && !f.conditional && <Badge variant="amber">missing</Badge>}
+                {f.requiredMissing ? <Badge variant="amber">Required</Badge> :
+                  !f.present && !f.conditional && <Badge variant="gray">Not recorded</Badge>}
               </div>
             ))}
           </Card>
