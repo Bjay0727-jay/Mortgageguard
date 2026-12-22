@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api";
+import { apiUrl } from "@/lib/api-url";
 import { useCapabilities } from "@/lib/capabilities";
 import { LoanAuditPanel } from "@/components/loan-audit-panel";
 import {
@@ -410,8 +411,7 @@ function LoanDetailWorkspace({ id }: { id: string }) {
     setDownloadingDocId(item.documentId);
     try {
       const token = api.getToken();
-      const base = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8787";
-      const res = await fetch(`${base}/api/v1/documents/${id}/${item.documentId}/download`, {
+      const res = await fetch(apiUrl(`/api/v1/documents/${id}/${item.documentId}/download`), {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       if (!res.ok) throw new Error("Download failed");

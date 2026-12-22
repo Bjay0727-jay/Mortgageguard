@@ -1,4 +1,4 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8787";
+import { apiUrl } from "./api-url";
 
 interface RequestOptions extends Omit<RequestInit, "body"> {
   body?: unknown;
@@ -42,7 +42,7 @@ class ApiClient {
       headers["Content-Type"] = "application/json";
     }
 
-    const res = await fetch(`${API_BASE}${path}`, {
+    const res = await fetch(apiUrl(path), {
       ...rest,
       headers,
       body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
@@ -93,7 +93,7 @@ class ApiClient {
   // callers never fall back to window.open without the token.
   async download(path: string): Promise<Blob> {
     const token = this.getToken();
-    const res = await fetch(`${API_BASE}${path}`, {
+    const res = await fetch(apiUrl(path), {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (res.status === 401) {

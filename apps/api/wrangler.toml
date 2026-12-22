@@ -84,6 +84,8 @@ bucket_name = "mortgageguard-exports-dev"
 # ─── Staging Overrides ───
 [env.staging]
 name = "mortgageguard-api-staging"
+workers_dev = false
+preview_urls = false
 [env.staging.vars]
 ENVIRONMENT = "staging"
 COMPLIANCE_QUEUE_NAME = "mortgageguard-staging-compliance"
