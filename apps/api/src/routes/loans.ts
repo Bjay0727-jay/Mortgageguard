@@ -68,6 +68,9 @@ const createLoanSchema = z.object({
 const RULE_AFFECTING_FIELDS = ["propertyState", "loanPurpose", "texasCashoutType", "loanProduct", "loanType", "lienPosition", "occupancyType"] as const;
 
 const updateLoanSchema = createLoanSchema.partial();
+// requestId identifies one save attempt and becomes the loan id, so retrying
+// after a lost response returns the saved loan instead of creating another.
+const newLoanSchema = createLoanSchema.extend({ requestId: z.string().uuid().optional() });
 
 const advanceStageSchema = z.object({
   targetStage: z.enum(LOAN_STAGES),
@@ -237,8 +240,23 @@ function hasActiveLoanAssignees(
   `.then((rows) => rows.length === ids.length);
 }
 
+// Serializes loan-number changes within a brokerage, then finds the loan using
+// that number. A row lock rather than a unique index, because existing databases
+// may already hold duplicates. (Hyperdrive doesn't support advisory locks.)
+async function findLoanByNumber(tx: ReturnType<typeof postgres>, companyId: string, loanNumber: string) {
+  await tx`SELECT id FROM companies WHERE id = ${companyId} FOR NO KEY UPDATE`;
+  const [loan] = await tx`SELECT id FROM loans
+    WHERE company_id = ${companyId} AND loan_number = ${loanNumber} AND is_deleted = false LIMIT 1`;
+  return loan;
+}
+
+const duplicateLoanNumber = (loanNumber: string) => ({
+  error: `Loan number ${loanNumber} already exists. Open it from the loan list, or use a different number.`,
+  code: "DUPLICATE_LOAN_NUMBER",
+});
+
 // ─── POST /api/v1/loans — Create a new loan ───
-loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createLoanSchema), async (c) => {
+loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", newLoanSchema), async (c) => {
   const user = c.get("user");
   const body = c.req.valid("json");
   const sql = connectWithArrays(c.env);
@@ -248,10 +266,19 @@ loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createL
   }
 
   const appDate = body.applicationDate || null;
+  const requestId = body.requestId ?? crypto.randomUUID();
+  const { loan, replayed } = await sql.begin(async (transaction) => {
+  // postgres.js transactions are callable tags at runtime.
+  const tx = transaction as unknown as typeof sql;
+  const sameNumber = await findLoanByNumber(tx, user.companyId, body.loanNumber);
+  const [saved] = await tx`SELECT * FROM loans WHERE id = ${requestId} AND company_id = ${user.companyId} AND loan_number = ${body.loanNumber} AND is_deleted = false`;
+  if (saved) return { loan: saved, replayed: true };
+  if (sameNumber) return { loan: null, replayed: false };
+
   // Insert the loan with full transaction-log + portal fields.
-  const [loan] = await sql`
+  const [loan] = await tx`
     INSERT INTO loans (
-      company_id, originator_id, loan_number,
+      id, company_id, originator_id, loan_number,
       borrower_last_name, borrower_first_name, co_borrower_name,
       applicant_email, applicant_phone, application_method,
       property_address, property_city, property_state, property_zip, property_county,
@@ -262,7 +289,7 @@ loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createL
       application_date, status, is_deleted,
       transaction_log_entered_at, transaction_log_due_at
     ) VALUES (
-      ${user.companyId}, ${user.userId}, ${body.loanNumber},
+      ${requestId}, ${user.companyId}, ${user.userId}, ${body.loanNumber},
       ${body.borrowerLastName}, ${body.borrowerFirstName}, ${body.coBorrowerName || null},
       ${body.applicantEmail || null}, ${body.applicantPhone || null}, ${body.applicationMethod || null},
       ${body.propertyAddress}, ${body.propertyCity}, ${body.propertyState}, ${body.propertyZip}, ${body.propertyCounty || null},
@@ -273,14 +300,27 @@ loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createL
       ${appDate ? appDate : sql`CURRENT_DATE`}, 'application', false,
       NOW(), ${appDate ? sql`${appDate}::date + INTERVAL '7 days'` : sql`CURRENT_DATE + INTERVAL '7 days'`}
     )
+    ON CONFLICT (id) DO NOTHING
     RETURNING *
   `;
+  if (!loan) return { loan: null, replayed: false };
 
   // Persist a transaction-log status snapshot for dashboards/top-actions.
   const txLog = deriveTransactionLogCompleteness(loan as any);
-  await sql`UPDATE loans SET transaction_log_status = ${txLog.status} WHERE id = ${loan.id}`;
+  await tx`UPDATE loans SET transaction_log_status = ${txLog.status} WHERE id = ${loan.id}`;
   (loan as any).transaction_log_status = txLog.status;
 
+  // Record in loan timeline
+  await tx`
+    INSERT INTO loan_timeline (loan_id, event_type, stage_to, description, performed_by)
+    VALUES (${loan.id}, 'loan_created', 'application', 'Loan application created', ${user.userId})
+  `;
+  return { loan, replayed: false };
+  });
+  if (!loan) return c.json(duplicateLoanNumber(body.loanNumber), 409);
+
+  // Everything below is idempotent, so a retry also completes a first attempt
+  // that saved the loan but failed before its events were sent.
   // Emit compliance event to generate checklist asynchronously
   await c.env.COMPLIANCE_QUEUE.send({
     type: "loan.created",
@@ -308,14 +348,9 @@ loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createL
     timestamp: new Date().toISOString(),
   });
 
-  // Record in loan timeline
-  await sql`
-    INSERT INTO loan_timeline (loan_id, event_type, stage_to, description, performed_by)
-    VALUES (${loan.id}, 'loan_created', 'application', 'Loan application created', ${user.userId})
-  `;
   await tryCreateOutboxEvent(sql, { companyId: user.companyId, eventType: "loan.created", aggregateType: "loan", aggregateId: loan.id, idempotencyKey: `loan:${loan.id}:loan.created`, payload: { loanNumber: body.loanNumber, state: body.propertyState, actorUserId: user.userId } });
 
-  return c.json({ loan }, 201);
+  return c.json({ loan }, replayed ? 200 : 201);
 });
 
 // ─── GET /api/v1/loans/new/context — Wizard context ───
@@ -668,7 +703,10 @@ loanRoutes.patch("/:id", requireCapability("updateLoan"), zValidator("json", upd
     (f) => body[f as keyof typeof body] !== undefined && String(body[f as keyof typeof body]) !== String(existing[COL[f]]),
   );
 
-  const [updated] = await sql`
+  const updated = await sql.begin(async (transaction) => {
+  const tx = transaction as unknown as typeof sql;
+  if (body.loanNumber && body.loanNumber !== existing.loan_number && await findLoanByNumber(tx, user.companyId, body.loanNumber)) return null;
+  const [row] = await tx`
     UPDATE loans SET
       loan_number = COALESCE(${body.loanNumber ?? null}, loan_number),
       borrower_first_name = COALESCE(${body.borrowerFirstName ?? null}, borrower_first_name),
@@ -702,6 +740,9 @@ loanRoutes.patch("/:id", requireCapability("updateLoan"), zValidator("json", upd
       compliance_owner_user_id = COALESCE(${body.complianceOwnerUserId ?? null}, compliance_owner_user_id),
       updated_at = NOW()
     WHERE id = ${loanId} RETURNING *`;
+  return row;
+  });
+  if (!updated) return c.json(duplicateLoanNumber(body.loanNumber!), 409);
 
   // Refresh transaction-log status snapshot.
   const txLog = deriveTransactionLogCompleteness(updated as any);

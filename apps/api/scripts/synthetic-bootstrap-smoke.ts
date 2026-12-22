@@ -65,6 +65,7 @@ async function main() {
       return {
         get: async (key: string) => objects.has(key) ? { body: objects.get(key) } : null,
         put: async (key: string, value: BodyInit) => { objects.set(key, value); },
+        delete: async (key: string) => { objects.delete(key); },
       };
     };
     // Every request opens its own clients; release them so one run stays within max_connections.
@@ -217,6 +218,51 @@ async function main() {
       await read(await request("/loans", { ...intake, loanNumber: "SYNTHETIC-X", processorUserId: staffOf(companyIds[1]) }, cedar), 400, "Other brokerage's staff");
       const { loan: assigned } = await read(await request("/loans", { ...intake, loanNumber: "SYNTHETIC-002", processorUserId: staffOf(companyIds[0]) }, cedar), 201, "Assigned intake");
       assert.equal(assigned.processor_user_id, staffOf(companyIds[0]));
+
+      // A repeated or simultaneous save returns one loan; another loan can't reuse its number.
+      const repeat = { ...intake, loanNumber: "SYNTHETIC-004", requestId: crypto.randomUUID() };
+      const saves = await Promise.all([1, 2, 3].map(() => request("/loans", repeat, cedar)));
+      assert.deepEqual(saves.map((save) => save.status).sort(), [200, 200, 201]);
+      assert.equal(new Set(await Promise.all(saves.map(async (save) => (await save.json() as any).loan.id))).size, 1);
+      await read(await request("/loans", { ...repeat, requestId: crypto.randomUUID() }, cedar), 409, "Reused loan number");
+      const race = await Promise.all([1, 2].map(() => request("/loans", { ...intake, loanNumber: "SYNTHETIC-005" }, cedar)));
+      assert.deepEqual(race.map((save) => save.status).sort(), [201, 409]);
+      await read(await request(`/loans/${repeat.requestId}`, { loanNumber: "SYNTHETIC-005" }, cedar, "PATCH"), 409, "Rename to a used number");
+      await read(await request("/loans", { ...repeat, loanNumber: "SYNTHETIC-006" }, elm), 409, "Other brokerage's request id");
+      await read(await request("/loans", { ...repeat, requestId: crypto.randomUUID() }, elm), 201, "Same number, other brokerage");
+      await deliver(complianceQueue, complianceMessages);
+      await deliver(auditQueue, auditMessages);
+      const [history4] = await sql`SELECT count(*) FILTER (WHERE event_type = 'loan_created')::int AS saved,
+        count(*) FILTER (WHERE event_type = 'loan.created')::int AS audited FROM loan_timeline WHERE loan_id = ${repeat.requestId}`;
+      assert.deepEqual(history4, { saved: 1, audited: 1 });
+
+      // Deleting a document reopens its requirement and lowers the score, even
+      // when its upload job runs late; deleting a replacement keeps the credit.
+      const scoreOf = async () => (await read(await request(`/loans/${repeat.requestId}/score`, undefined, cedar), 200, "Score")).score as number;
+      const attach = async () => {
+        const form = new FormData();
+        form.set("file", new File(["%PDF-1.4 fictional"], "fictional.pdf", { type: "application/pdf" }));
+        form.set("documentType", "initial_loan_estimate");
+        const response = await request(`/documents/upload/${repeat.requestId}`, form, cedar);
+        assert.ok(response.ok, "Upload");
+        return (await response.json() as any).document.id as string;
+      };
+      const remove = async (id: string) => read(await request(`/documents/${repeat.requestId}/${id}`, undefined, cedar, "DELETE"), 200, "Delete");
+      assert.equal(await scoreOf(), 0);
+      const original = await attach();
+      const replacement = await attach();
+      await deliver(complianceQueue, complianceMessages);
+      const credited = await scoreOf();
+      assert.ok(credited > 0);
+      await remove(replacement);
+      assert.equal(await scoreOf(), credited);
+      await remove(original);
+      assert.equal(await scoreOf(), 0);
+      await remove(await attach());
+      await deliver(complianceQueue, complianceMessages);
+      assert.equal(await scoreOf(), 0);
+      const [cleared] = await sql`SELECT compliance_score, docs_complete FROM loans WHERE id = ${repeat.requestId}`;
+      assert.deepEqual(cleared, { compliance_score: 0, docs_complete: 0 });
 
       // The queue job has not run: the gate must still see the requirements.
       const gate = await read(await request(`/loans/${assigned.id}/gate/processing`, undefined, cedar), 200, "Gate preview");

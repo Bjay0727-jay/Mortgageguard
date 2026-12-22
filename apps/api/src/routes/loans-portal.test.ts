@@ -43,8 +43,8 @@ vi.mock("postgres", () => ({
     // loans
     if (q.includes("INSERT INTO loans")) {
       const row = {
-        id: `loan-${state.loans.length + 1}`, company_id: values[0], status: "application",
-        loan_number: values[2], borrower_last_name: values[3], borrower_first_name: values[4],
+        id: `loan-${state.loans.length + 1}`, company_id: values[1], status: "application",
+        loan_number: values[3], borrower_last_name: values[4], borrower_first_name: values[5],
         property_state: "TX", loan_purpose: "purchase", loan_product: "conventional", loan_type: "fixed",
         lien_position: "first", occupancy_type: "primary", texas_cashout_type: "none",
         application_date: "2026-06-01", originator_nmls_id: "999", loan_originator_name: "Officer",

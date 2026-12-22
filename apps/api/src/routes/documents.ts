@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import postgres from "postgres";
 import type { Env } from "../env";
 import { requireCapability } from "../middleware/auth";
+import { calculateScore, syncDocumentChecks } from "../services/compliance-engine";
 import {
   ALLOWED_DOCUMENT_MIME_TYPES,
   buildDocumentKey,
@@ -133,7 +134,13 @@ documentRoutes.delete("/:loanId/:docId", requireCapability("deleteLoanDocument")
   const [doc] = await sql`SELECT ld.* FROM loan_documents ld JOIN loans l ON l.id = ld.loan_id WHERE ld.id = ${docId} AND ld.loan_id = ${loanId} AND l.company_id = ${user.companyId}`;
   if (!doc) return c.json({ error: "Document not found" }, 404);
   await c.env.DOCUMENTS.delete(doc.file_path);
-  await sql`DELETE FROM loan_documents WHERE id = ${docId}`;
+  // Reopen the requirement with the deletion so the score can't keep credit for it.
+  await sql.begin(async (transaction) => {
+    const tx = transaction as unknown as typeof sql;
+    await tx`DELETE FROM loan_documents WHERE id = ${docId}`;
+    await syncDocumentChecks(tx, loanId);
+  });
+  await calculateScore(loanId, c.env);
   await c.env.AUDIT_QUEUE.send({
     type: "document.deleted",
     ...auditBase(c, user, loanId),

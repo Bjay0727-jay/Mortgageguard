@@ -417,6 +417,34 @@ export async function initializeComplianceChecks(
   }
 }
 
+// ─── Match Checks to Documents ───
+// Passes or reopens each check using the gate's rule: the latest document of the
+// type must have a valid status. Waived and N/A checks are left alone.
+// Literal results, not a computed value, so this works for enum and varchar columns.
+export async function syncDocumentChecks(sql: ReturnType<typeof postgres>, loanId: string): Promise<void> {
+  const documents = await sql`
+    SELECT document_type as "documentType", status::text as "status", uploaded_at as "uploadedAt"
+    FROM loan_documents WHERE loan_id = ${loanId}`;
+  const checks = await sql`
+    SELECT cc.id, cc.result::text as "result", cc.required_document_id as "requiredDocumentId",
+      rd.document_type as "documentType", rd.display_name as "displayName"
+    FROM compliance_checks cc JOIN required_documents rd ON rd.id = cc.required_document_id
+    WHERE cc.loan_id = ${loanId} AND cc.result::text IN ('pass', 'pending')`;
+  const { unsatisfied } = computeGateSatisfaction({
+    requirements: checks as unknown as GateRequirementRow[],
+    documents: documents as unknown as LoanDocumentRow[],
+  });
+  const missing = new Set(unsatisfied.map((row) => row.requiredDocumentId));
+  for (const check of checks) {
+    const satisfied = !missing.has(check.requiredDocumentId);
+    if (satisfied && check.result === "pending") {
+      await sql`UPDATE compliance_checks SET result = 'pass', checked_at = NOW() WHERE id = ${check.id}`;
+    } else if (!satisfied && check.result === "pass") {
+      await sql`UPDATE compliance_checks SET result = 'pending', checked_at = NOW() WHERE id = ${check.id}`;
+    }
+  }
+}
+
 // ─── Queue Consumer: Process Compliance Events ───
 export async function processComplianceEvent(event: ComplianceEvent, env: Env): Promise<void> {
   switch (event.type) {
@@ -426,19 +454,11 @@ export async function processComplianceEvent(event: ComplianceEvent, env: Env): 
     }
     case "document.uploaded":
     case "document.replaced": {
-      // Re-evaluate compliance checks for this loan
-      const { documentType } = event.payload as any;
       const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
 
-      // Mark matching compliance check as pass
-      await sql`
-        UPDATE compliance_checks SET result = 'pass', checked_at = NOW()
-        WHERE loan_id = ${event.loanId}
-          AND required_document_id IN (
-            SELECT id FROM required_documents WHERE document_type = ${documentType}
-          )
-          AND result = 'pending'
-      `;
+      // From the documents on file now, not the message: the upload may have been
+      // deleted before this ran.
+      await syncDocumentChecks(sql, event.loanId);
 
       // Recalculate score
       await calculateScore(event.loanId, env);
