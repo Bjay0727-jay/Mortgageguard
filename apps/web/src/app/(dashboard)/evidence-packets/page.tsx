@@ -154,7 +154,7 @@ export default function EvidencePacketsPage() {
       key: "actions",
       header: "Actions",
       render: (p) => (
-        <div className="flex flex-wrap gap-1.5">
+        <div data-packet-id={p.id} className="flex flex-wrap gap-1.5">
           {packetFormats(p.status).length > 0 && can("downloadEvidencePackets") && (
             <>
               <Button size="sm" variant="secondary" onClick={() => viewPacket(p.id)}>View</Button>

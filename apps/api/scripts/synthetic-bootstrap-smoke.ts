@@ -11,6 +11,26 @@ import worker from "../src/index";
 import type { Env, ComplianceEvent, AuditEvent } from "../src/env";
 import { hashPassword } from "../src/lib/passwords";
 
+// Small valid one-page PDF. All offsets are bytes because content is ASCII.
+function syntheticPdf(): string {
+  const stream = "0.5 w 20 20 160 80 re S\n";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Resources << >> /Contents 4 0 R >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}endstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  for (const [i, object] of objects.entries()) {
+    offsets.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  return pdf + `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` +
+    offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("") +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+}
+
 async function main() {
   const input = process.env.MG_SYNTHETIC_DATABASE_URL;
   if (!input) throw new Error("Set MG_SYNTHETIC_DATABASE_URL for a disposable loopback database");
@@ -313,7 +333,7 @@ async function main() {
       assert.equal(unique.distinct, checks.total);
 
       // Upload what the gate asks for, then the permitted move succeeds.
-      const pdf = "%PDF-1.4 fictional document";
+      const pdf = syntheticPdf();
       let documentId = "";
       for (const { documentType } of gate.unsatisfied) {
         const form = new FormData();
@@ -381,6 +401,16 @@ async function main() {
       const moves = await sql`SELECT performed_by FROM loan_timeline WHERE loan_id = ${assigned.id} AND event_type = 'loan.stage_advanced'`;
       assert.equal(moves.length, 1);
       assert.equal(moves[0].performed_by, staffOf(companyIds[0]));
+
+      if (process.env.MG_SYNTHETIC_BROWSER === "1") {
+        const { runSyntheticBrowser } = await import("./synthetic-browser");
+        await runSyntheticBrowser({
+          accounts,
+          loanId: assigned.id,
+          document: { id: documentId, filename: "fictional.pdf", bytes: Buffer.from(pdf) },
+          fetch: (request) => invoke(() => worker.fetch(request, env)),
+        });
+      }
     }
   } finally {
     await sql.end();
