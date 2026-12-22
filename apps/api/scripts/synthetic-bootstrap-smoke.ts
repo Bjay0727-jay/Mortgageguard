@@ -68,8 +68,30 @@ async function main() {
         delete: async (key: string) => { objects.delete(key); },
       };
     };
-    // Every request opens its own clients; release them so one run stays within max_connections.
-    const appUrl = `${url.href}?idle_timeout=1`;
+    // The loopback harness runs every request and queue delivery in one Node
+    // process, so idle request-local clients keep their sockets until expiry.
+    // Tag only harness connections and pace sequential invocations on observed
+    // capacity; never increase the DB limit or serialize the explicit replay race.
+    const appUrl = `${url.href}?idle_timeout=1&application_name=mortgageguard-smoke-app`;
+    let peakObservedSessions = 0;
+    let throttleCount = 0;
+    async function awaitAppSessionsAtMost(limit: number) {
+      const deadline = Date.now() + 4_000;
+      for (;;) {
+        const [row] = await sql`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND application_name = 'mortgageguard-smoke-app'`;
+        const active = Number(row.n);
+        peakObservedSessions = Math.max(peakObservedSessions, active);
+        if (active <= limit) return;
+        if (Date.now() >= deadline) throw new Error(`Loopback smoke connections did not drain below ${limit}`);
+        throttleCount++;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+    }
+    const invoke = async <T>(run: () => Promise<T>): Promise<T> => {
+      await awaitAppSessionsAtMost(8);
+      return run();
+    };
     const complianceQueue = "mortgageguard-staging-compliance";
     const auditQueue = "mortgageguard-staging-audit";
     const complianceMessages: ComplianceEvent[] = [];
@@ -85,11 +107,11 @@ async function main() {
       AUDIT_QUEUE: { send: async (event: AuditEvent) => { auditMessages.push(event); } },
     } as unknown as Env;
     const request = (path: string, body?: object, token?: string, method = body ? "POST" : "GET") =>
-      worker.fetch(new Request("http://localhost/api/v1" + path, {
+      invoke(() => worker.fetch(new Request("http://localhost/api/v1" + path, {
         method,
         headers: { ...(body && !(body instanceof FormData) && { "content-type": "application/json" }), ...(token && { authorization: `Bearer ${token}` }) },
         ...(body && { body: body instanceof FormData ? body : JSON.stringify(body) }),
-      }), env);
+      }), env));
     const tokens: string[] = [];
     for (const [i, a] of accounts.entries()) {
       const response = await request("/auth/login", { email: a.email, password: a.password });
@@ -156,15 +178,15 @@ async function main() {
       END $$;
       CREATE TRIGGER synthetic_stop_checklist BEFORE INSERT ON compliance_checks
         FOR EACH ROW EXECUTE FUNCTION synthetic_stop_checklist();`);
-    await worker.queue(batch(complianceQueue, compliance[0]), env);
+    await invoke(() => worker.queue(batch(complianceQueue, compliance[0]), env));
     const [interrupted] = await sql`SELECT count(*)::int AS total FROM compliance_checks WHERE loan_id = ${loan.id}`;
     assert.equal(interrupted.total, 0, "An interrupted initialization must roll back all its rows");
     assert.equal(acknowledged, 0);
     assert.equal(retried, 1);
     await sql.unsafe("DROP TRIGGER synthetic_stop_checklist ON compliance_checks; DROP FUNCTION synthetic_stop_checklist();");
 
-    await worker.queue(batch(complianceQueue, compliance[0]), env);
-    await worker.queue(batch(auditQueue, audit[0]), env);
+    await invoke(() => worker.queue(batch(complianceQueue, compliance[0]), env));
+    await invoke(() => worker.queue(batch(auditQueue, audit[0]), env));
     assert.equal(acknowledged, 2);
     assert.equal(retried, 1);
     const [checks] = await sql`SELECT count(*)::int AS total FROM compliance_checks WHERE loan_id = ${loan.id}`;
@@ -179,6 +201,7 @@ async function main() {
     assert.equal(timeline.audit, 1);
     const [first] = await sql`SELECT id FROM compliance_checks WHERE loan_id = ${loan.id} ORDER BY id LIMIT 1`;
     await sql`UPDATE compliance_checks SET result = 'pass', checked_at = NOW() WHERE id = ${first.id}`;
+    await awaitAppSessionsAtMost(8);
     await Promise.all([
       worker.queue(batch(complianceQueue, compliance[0]), env),
       worker.queue(batch(complianceQueue, compliance[0]), env),
@@ -196,6 +219,8 @@ async function main() {
 
     await intakeToExport();
     console.log(`PASS: two synthetic owners; interrupted checklist rolled back; concurrent replays preserved ${checks.total} unique checks, recorded progress, and one async audit row.`);
+    await awaitAppSessionsAtMost(0);
+    console.log(`PASS: loopback application sessions drained (peak observed ${peakObservedSessions}, wait polls ${throttleCount}).`);
     console.log("PASS: intake to audit export, stage gate, corrected-loan replay, outbox delivery, and brokerage isolation.");
 
     // One fictional loan from guided intake through JSON/HTML audit packets.
@@ -208,7 +233,7 @@ async function main() {
       };
       const deliver = async (queue: string, messages: (ComplianceEvent | AuditEvent)[]) => {
         const before = retried;
-        for (const body of messages.splice(0)) await worker.queue(batch(queue, body), env);
+        for (const body of messages.splice(0)) await invoke(() => worker.queue(batch(queue, body), env));
         assert.equal(retried, before, `Every ${queue} message must be handled`);
       };
       complianceMessages.length = 0;
