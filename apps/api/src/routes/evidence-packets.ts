@@ -193,6 +193,7 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
         citations: [...citationMap.values()],
         auditTrail: timeline as any[],
         rulesLoaded,
+        expectedChecklistSize: Number(loan.docs_required ?? 0),
       });
 
       const record = await persistPacket(c, user, sql, payload, "loan");
