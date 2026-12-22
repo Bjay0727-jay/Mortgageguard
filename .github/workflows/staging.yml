@@ -1,7 +1,7 @@
 name: Private staging
 
-# Deploys fictional-data staging to its own free Cloudflare account and Neon
-# project. Uses only STAGING_* secrets from the mortgageguard-staging
+# Deploys fictional-data staging to staging-only Cloudflare resources and its own
+# Neon project. Uses only STAGING_* secrets from the mortgageguard-staging
 # environment, never the production ones, and does nothing until all are saved.
 on:
   workflow_dispatch:

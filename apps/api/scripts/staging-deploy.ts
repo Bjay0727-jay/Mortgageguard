@@ -1,9 +1,11 @@
 /**
  * Private staging deploy: fictional data only. Run by .github/workflows/staging.yml.
  *
- * Fails closed. It refuses a Cloudflare account that holds any other Worker and
- * a database it didn't initialize. The web address stays off until the sign-in
- * policy is attached, and is switched off again if a signed-out request gets in.
+ * Shares a Cloudflare account with live apps, so it only creates or changes
+ * resources with the staging names below. Fails closed: it refuses a database it
+ * didn't initialize or that another app uses. The web address stays off until
+ * the sign-in policy is attached, and is switched off again if a signed-out
+ * request gets in.
  */
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -47,18 +49,31 @@ const storage = {
   STORAGE_SECRET_ACCESS_KEY: need("STAGING_STORAGE_SECRET_ACCESS_KEY"),
 };
 
-async function cf<T = any>(method: string, route: string, body?: unknown): Promise<T> {
+type Reply<T> = { success?: boolean; result: T; result_info?: { total_count?: number }; errors?: { code: number; message: string }[] };
+
+async function request<T>(method: string, route: string, body?: unknown): Promise<Reply<T>> {
   const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}${route}`, {
     method,
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
-  const payload = await response.json().catch(() => ({})) as { success?: boolean; result: T; errors?: { code: number; message: string }[] };
+  const payload = await response.json().catch(() => ({})) as Reply<T>;
   if (!response.ok || !payload.success) {
     const reason = payload.errors?.map((error) => `${error.code} ${error.message}`).join("; ") || `status ${response.status}`;
     throw new Error(`Cloudflare ${method} ${route.split("?")[0]} failed: ${reason}`);
   }
-  return payload.result;
+  return payload;
+}
+
+const cf = async <T = any>(method: string, route: string, body?: unknown): Promise<T> => (await request<T>(method, route, body)).result;
+
+async function list<T>(route: string): Promise<T[]> {
+  const items: T[] = [];
+  for (let page = 1; ; page++) {
+    const { result, result_info } = await request<T[]>("GET", `${route}?per_page=100&page=${page}`);
+    items.push(...result);
+    if (!result.length || items.length >= (result_info?.total_count ?? 0)) return items;
+  }
 }
 
 function checkInputs() {
@@ -99,6 +114,16 @@ async function prepareDatabase() {
   }
 }
 
+type Hyperdrive = { id: string; name: string; origin?: { host?: string } };
+
+// The database must belong to staging alone, never to a live app.
+async function refuseSharedDatabase() {
+  const host = (value = "") => value.toLowerCase().replace("-pooler", "");
+  const shared = (await list<Hyperdrive>("/hyperdrive/configs"))
+    .some((item) => item.name !== DATABASE && host(item.origin?.host) === host(databaseUrl.hostname));
+  if (shared) throw new Error("Another app in this account uses this database. Staging needs its own.");
+}
+
 async function ensureHyperdrive(): Promise<string> {
   const config = {
     name: DATABASE,
@@ -111,12 +136,12 @@ async function ensureHyperdrive(): Promise<string> {
     caching: { disabled: true },
     origin_connection_limit: 10,
   };
-  const existing = (await cf<{ id: string; name: string }[]>("GET", "/hyperdrive/configs?per_page=100")).find((item) => item.name === DATABASE);
+  const existing = (await list<Hyperdrive>("/hyperdrive/configs")).find((item) => item.name === DATABASE);
   return (existing ? await cf("PUT", `/hyperdrive/configs/${existing.id}`, config) : await cf("POST", "/hyperdrive/configs", config)).id;
 }
 
 async function ensureNamespaces(): Promise<Record<string, string>> {
-  const existing = await cf<{ id: string; title: string }[]>("GET", "/storage/kv/namespaces?per_page=100");
+  const existing = await list<{ id: string; title: string }>("/storage/kv/namespaces");
   const ids: Record<string, string> = {};
   for (const [binding, title] of Object.entries(NAMESPACES)) {
     ids[binding] = (existing.find((item) => item.title === title) ?? await cf("POST", "/storage/kv/namespaces", { title })).id;
@@ -125,7 +150,7 @@ async function ensureNamespaces(): Promise<Record<string, string>> {
 }
 
 async function ensureQueues() {
-  const existing = new Set((await cf<{ queue_name: string }[]>("GET", "/queues?per_page=100")).map((item) => item.queue_name));
+  const existing = new Set((await list<{ queue_name: string }>("/queues")).map((item) => item.queue_name));
   for (const queue_name of QUEUES) if (!existing.has(queue_name)) await cf("POST", "/queues", { queue_name });
 }
 
@@ -169,7 +194,23 @@ function deployWeb(origin: string) {
 const setAddress = (worker: string, enabled: boolean) =>
   cf("POST", `/workers/scripts/${worker}/subdomain`, { enabled, previews_enabled: false });
 
-async function requireSignIn() {
+type AccessApp = {
+  id: string; name: string; domain?: string; self_hosted_domains?: string[];
+  destinations?: { type?: string; uri?: string; worker_id?: string }[];
+};
+
+// Access applies hostname rules before Worker rules, so another application's
+// rule for this address (wildcards included) would replace the staging policy.
+function overridesStaging(app: AccessApp, hostname: string, workerId: string): boolean {
+  const addresses = [app.domain, ...(app.self_hosted_domains ?? []), ...(app.destinations ?? []).map((item) => item.uri)];
+  return (app.destinations ?? []).some((item) => item.worker_id === workerId) || addresses.some((address) => {
+    if (!address) return false;
+    const pattern = address.replace(/^https?:\/\//, "").split(/[/:]/)[0];
+    return new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "i").test(hostname);
+  });
+}
+
+async function requireSignIn(origin: string) {
   const worker = (await cf<{ id: string; tag?: string }[]>("GET", "/workers/scripts")).find((item) => item.id === WEB);
   if (!worker?.tag) throw new Error("Could not find the staging web Worker's ID");
   const providers = await cf<{ type: string }[]>("GET", "/access/identity_providers");
@@ -179,9 +220,9 @@ async function requireSignIn() {
     destinations: [{ type: "worker", worker_id: worker.tag }],
     policies: [{ name: "Staging testers", decision: "allow", include: emails.map((email) => ({ email: { email } })) }],
   };
-  const apps = await cf<{ id: string; name: string }[]>("GET", "/access/apps?per_page=100");
-  if (apps.some((item) => item.name !== WEB && !["App Launcher", "Warp Login App"].includes(item.name))) {
-    throw new Error("The account has another Access application, which could override the staging policy");
+  const apps = await list<AccessApp>("/access/apps");
+  if (apps.some((item) => item.name !== WEB && overridesStaging(item, new URL(origin).hostname, worker.tag!))) {
+    throw new Error("Another Access application covers the staging address and would override its policy");
   }
   const existing = apps.find((item) => item.name === WEB);
   await (existing ? cf("PUT", `/access/apps/${existing.id}`, app) : cf("POST", "/access/apps", app));
@@ -218,16 +259,15 @@ async function main() {
   checkInputs();
 
   step("Checking the Cloudflare account");
-  const others = (await cf<{ id: string }[]>("GET", "/workers/scripts")).filter((worker) => worker.id !== API && worker.id !== WEB);
-  if (others.length) throw new Error("This Cloudflare account runs other Workers. Staging needs its own free account.");
   const subdomain = (await cf<{ subdomain?: string }>("GET", "/workers/subdomain").catch(() => null))?.subdomain;
-  if (!subdomain) throw new Error("Open Workers & Pages once in the staging account's dashboard to create its workers.dev subdomain");
+  if (!subdomain) throw new Error("Open Workers & Pages once in the Cloudflare dashboard to create its workers.dev subdomain");
   if (!(await cf("GET", "/access/organizations").catch(() => null))) {
-    throw new Error("Open Zero Trust once in the staging account's dashboard and choose the Free plan (or check the token's Access permissions)");
+    throw new Error("Open Zero Trust once in the Cloudflare dashboard and choose the Free plan (or check the token's Access permissions)");
   }
   hide(subdomain);
   const origin = `https://${WEB}.${subdomain}.workers.dev`;
 
+  await refuseSharedDatabase();
   step("Preparing the database and two fictional brokerages");
   await prepareDatabase();
   step("Creating the database connection, key-value stores and queues");
@@ -242,7 +282,7 @@ async function main() {
   deployWeb(origin);
   await setAddress(WEB, false);
   step("Attaching the sign-in policy");
-  await requireSignIn();
+  await requireSignIn(origin);
   await sleep(15_000);
   step("Switching on the address and checking signed-out visitors");
   try {
