@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
-import postgres from "postgres";
+import { connectWithArrays } from "../lib/db";
 import type { Env } from "../env";
 import { requireCapability } from "../middleware/auth";
 import { sanitizePathSegment } from "../lib/documents";
@@ -22,7 +22,7 @@ import { tryCreateOutboxEvent } from "../lib/outbox";
 export const evidencePacketRoutes = new Hono<{ Bindings: Env }>();
 
 function db(env: Env) {
-  return postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  return connectWithArrays(env);
 }
 
 function audit(c: any, user: any, partial: Record<string, unknown>) {
@@ -135,8 +135,8 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
       // Inventory visibility is an export preference, not a readiness input.
       // When hidden, fetch only the facts needed to classify the latest evidence.
       const documents = scope.includeDocuments
-        ? await sql`SELECT id, document_type AS "documentType", file_name AS "fileName", status, uploaded_by AS "uploadedBy", uploaded_at AS "uploadedAt", version FROM loan_documents WHERE loan_id = ${loanId} ORDER BY uploaded_at DESC NULLS LAST, version DESC NULLS LAST, id DESC`
-        : await sql`SELECT document_type AS "documentType", status FROM loan_documents WHERE loan_id = ${loanId} ORDER BY uploaded_at DESC NULLS LAST, version DESC NULLS LAST, id DESC`;
+        ? await sql`SELECT id, document_type AS "documentType", file_name AS "fileName", status, uploaded_by AS "uploadedBy", uploaded_at AS "uploadedAt" FROM loan_documents WHERE loan_id = ${loanId} ORDER BY uploaded_at DESC NULLS LAST, id DESC`
+        : await sql`SELECT document_type AS "documentType", status FROM loan_documents WHERE loan_id = ${loanId} ORDER BY uploaded_at DESC NULLS LAST, id DESC`;
       const tasks = await sql`SELECT id, title, task_type AS "type", status, due_at AS "dueAt" FROM loan_tasks WHERE loan_id = ${loanId} ORDER BY due_at NULLS LAST`;
       const timeline = body.includeAuditTrail === false ? [] : await sql`SELECT event_type AS "eventType", description, occurred_at AS "occurredAt", metadata FROM loan_timeline WHERE loan_id = ${loanId} ORDER BY occurred_at`;
 
@@ -214,7 +214,7 @@ evidencePacketRoutes.post("/programs", requireCapability("generateEvidencePacket
 
     try {
       const company = await companyRow(sql, user.companyId);
-      const programRows = await sql`SELECT program_key AS "programKey", program_name AS "name", status, owner, is_required AS "isRequired", applicable, file_path AS "filePath", document_version AS "documentVersion", document_status AS "documentStatus", last_reviewed_at AS "lastReviewedAt", next_review_due_at AS "nextReviewDueAt" FROM compliance_programs WHERE company_id = ${user.companyId} ORDER BY is_required DESC, program_name`;
+      const programRows = await sql`SELECT program_key AS "programKey", program_name AS "name", status, owner, is_required AS "isRequired", applicable, file_path AS "filePath", version AS "documentVersion", document_status AS "documentStatus", last_reviewed_at AS "lastReviewedAt", next_review_due AS "nextReviewDueAt" FROM compliance_programs WHERE company_id = ${user.companyId} ORDER BY is_required DESC, program_name`;
 
       const now = Date.now();
       const programs = (programRows as any[]).map((p) => ({

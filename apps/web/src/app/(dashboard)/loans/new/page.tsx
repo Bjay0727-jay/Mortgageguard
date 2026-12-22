@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api";
@@ -61,6 +61,7 @@ export default function NewLoanWizard() {
   const [step, setStep] = useState(0);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const attempt = useRef({ details: "", requestId: "" });
 
   const loadCtx = useCallback(async () => {
     setContextError(false);
@@ -138,6 +139,11 @@ export default function NewLoanWizard() {
         processorUserId: form.processorUserId || undefined,
         complianceOwnerUserId: form.complianceOwnerUserId || undefined,
       };
+      // Retrying the same details reuses the id, so a save whose response was lost
+      // opens that loan. Changed details are a new save.
+      const details = JSON.stringify(payload);
+      if (attempt.current.details !== details) attempt.current = { details, requestId: crypto.randomUUID() };
+      payload.requestId = attempt.current.requestId;
       const { loan } = await api.post<{ loan: { id: string } }>("/api/v1/loans", payload);
       toast({ variant: "success", title: "Loan saved", description: `${form.loanNumber} was saved. Open Checklist to verify document requirements.` });
       router.push(`/loans/${encodeURIComponent(loan.id)}`);

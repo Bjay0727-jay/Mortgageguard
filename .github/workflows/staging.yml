@@ -1,0 +1,74 @@
+name: Private staging
+
+# Deploys fictional-data staging to staging-only Cloudflare resources and its own
+# Neon project. Uses only STAGING_* secrets from the mortgageguard-staging
+# environment, never the production ones, and does nothing until all are saved.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/hopeful-pascal-cl7arq]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mortgageguard-staging
+
+jobs:
+  deploy:
+    name: Deploy private staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: mortgageguard-staging
+    env:
+      STAGING_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.STAGING_CLOUDFLARE_ACCOUNT_ID }}
+      STAGING_CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+      STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+      STAGING_STORAGE_ENDPOINT: ${{ secrets.STAGING_STORAGE_ENDPOINT }}
+      STAGING_STORAGE_REGION: ${{ secrets.STAGING_STORAGE_REGION }}
+      STAGING_STORAGE_ACCESS_KEY_ID: ${{ secrets.STAGING_STORAGE_ACCESS_KEY_ID }}
+      STAGING_STORAGE_SECRET_ACCESS_KEY: ${{ secrets.STAGING_STORAGE_SECRET_ACCESS_KEY }}
+      STAGING_ACCESS_EMAILS: ${{ secrets.STAGING_ACCESS_EMAILS }}
+      STAGING_CEDAR_PASSWORD: ${{ secrets.STAGING_CEDAR_PASSWORD }}
+      STAGING_ELM_PASSWORD: ${{ secrets.STAGING_ELM_PASSWORD }}
+    steps:
+      - name: Check staging secrets
+        id: secrets
+        run: |
+          missing=""
+          for name in $(env | grep -o '^STAGING_[A-Z_]*' | sort); do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::Staging not deployed. Missing secrets:$missing"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        if: steps.secrets.outputs.ready == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          node-version: 22
+
+      - run: pnpm install --frozen-lockfile
+        if: steps.secrets.outputs.ready == 'true'
+        # Install scripts never see the staging credentials.
+        env:
+          STAGING_CLOUDFLARE_API_TOKEN: ""
+          STAGING_DATABASE_URL: ""
+          STAGING_STORAGE_SECRET_ACCESS_KEY: ""
+          STAGING_CEDAR_PASSWORD: ""
+          STAGING_ELM_PASSWORD: ""
+
+      - name: Deploy and verify
+        if: steps.secrets.outputs.ready == 'true'
+        working-directory: apps/api
+        run: pnpm exec tsx scripts/staging-deploy.ts

@@ -3,14 +3,27 @@ name: CI/CD
 on:
   push:
     branches: [main]
+  # Every PR, including stacked ones. Migrate and deploy stay limited to main pushes.
   pull_request:
-    branches: [main]
 
 jobs:
   # ─── Test & Typecheck (runs on every push/PR) ───
   test:
     name: Test & Typecheck
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: mortgageguard_synthetic
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
 
@@ -31,6 +44,12 @@ jobs:
 
       - name: Test API
         run: cd apps/api && npx vitest run
+
+      # Unit tests mock the database; this runs the API against real Postgres.
+      - name: Intake-to-export acceptance (disposable Postgres)
+        run: cd apps/api && npx tsx scripts/synthetic-bootstrap-smoke.ts
+        env:
+          MG_SYNTHETIC_DATABASE_URL: postgres://postgres@127.0.0.1:5432/mortgageguard_synthetic
 
       - name: Test Web
         run: cd apps/web && npx vitest run

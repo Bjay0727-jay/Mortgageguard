@@ -109,7 +109,7 @@ export async function createOutboxEvent(sql: any, input: CreateOutboxEventInput)
   const [row] = await sql`
     INSERT INTO event_outbox (company_id, event_type, aggregate_type, aggregate_id, payload, idempotency_key, max_attempts)
     VALUES (${input.companyId ?? null}, ${input.eventType}, ${input.aggregateType}, ${input.aggregateId ?? null}, ${sql.json(payload)}, ${idempotencyKey}, ${maxAttempts})
-    ON CONFLICT (idempotency_key) DO NOTHING
+    ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
     RETURNING *`;
   if (row) return row as OutboxEvent;
   // Lost a race — return the now-existing row.
@@ -128,7 +128,9 @@ export async function createOutboxEvents(sql: any, inputs: CreateOutboxEventInpu
 export async function tryCreateOutboxEvent(sql: any, input: CreateOutboxEventInput): Promise<OutboxEvent | null> {
   try {
     return await createOutboxEvent(sql, input);
-  } catch {
+  } catch (error) {
+    // Non-fatal to the caller, but a lost audit event must be visible in logs.
+    console.error(`[OUTBOX] Could not record ${input.eventType}: ${error instanceof Error ? error.message : error}`);
     return null;
   }
 }

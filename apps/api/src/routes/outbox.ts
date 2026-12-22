@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
-import postgres from "postgres";
+import { connectWithArrays } from "../lib/db";
 import type { Env } from "../env";
 import { requireCapability } from "../middleware/auth";
 import { redactPayload, markOutboxDeadLetter, retryOutboxEvent } from "../lib/outbox";
@@ -11,7 +11,7 @@ import { buildDefaultHandlers } from "../lib/outbox-handlers";
 export const outboxRoutes = new Hono<{ Bindings: Env }>();
 
 function db(env: Env) {
-  return postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  return connectWithArrays(env);
 }
 
 function audit(c: any, user: any, partial: Record<string, unknown>) {

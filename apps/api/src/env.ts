@@ -9,6 +9,11 @@ export interface Env {
   // R2 Object Storage
   DOCUMENTS: R2Bucket;
   EXPORTS: R2Bucket;
+  // Staging only: S3-compatible storage used in place of the R2 bindings.
+  STORAGE_ENDPOINT?: string;
+  STORAGE_REGION?: string;
+  STORAGE_ACCESS_KEY_ID?: string;
+  STORAGE_SECRET_ACCESS_KEY?: string;
 
   // KV Namespaces
   RULE_CACHE: KVNamespace;
@@ -50,4 +55,6 @@ export interface AuditEvent {
   details: Record<string, unknown>;
   ipAddress: string;
   timestamp: string;
+  // Set when delivered from event_outbox; makes redelivery idempotent.
+  outboxId?: string;
 }
