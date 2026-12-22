@@ -4,6 +4,8 @@ This is an engineering release gate, not a claim that staging exists or that the
 
 ## Environment gate
 
+- **No-cost-only staging:** use a dedicated hard-limited free project, not a shared metered plan or a paid plan’s included allowance. The separate Neon Free project is verified blank. Do not enable billable storage, paid features, or overage-capable subscriptions to complete the pilot. If a hosted component cannot meet this constraint, prove the workflow locally and mark that hosted component NOT RUN.
+
 - Cana Ridge Technologies operates the service; use dedicated Mortgage Guard resources and fresh test accounts, not any Assure, CRM, or legacy Mortgage Guard resources.
 - Use a private web Worker and a separate API Worker. Record the web and API revisions, actual service targets, and exact allowed web origin. No fallback to the production API.
 - Use an empty, dedicated Postgres database with staging-only credentials through its own Hyperdrive configuration. Apply repository schema with stop-on-error and verify it before inserting fictional data. Use the direct, unpooled Neon endpoint for this binding and disable Hyperdrive query caching for read-after-write acceptance. Do not copy or branch from production data.
