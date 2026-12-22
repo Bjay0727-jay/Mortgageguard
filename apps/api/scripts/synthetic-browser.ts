@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
@@ -9,6 +10,7 @@ const api = "http://127.0.0.1:8787";
 type Fixture = {
   accounts: ReadonlyArray<{ email: string; password: string }>;
   loanId: string;
+  document: { id: string; filename: string; bytes: Buffer };
   fetch: (request: Request) => Promise<Response>;
 };
 
@@ -100,13 +102,60 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
     await page.getByRole("tab", { name: "Transaction Log (2)", exact: true }).click();
     await page.getByText("2 required transaction-log fields are missing. 5 additional displayed fields are blank.", { exact: true }).waitFor();
     await page.goto(web + "/loans/" + fixture.loanId);
+    await page.getByRole("tab", { name: /^Documents\b/ }).click();
+    const document = page.locator(`[data-document-id="${fixture.document.id}"]`);
+    const originalPath = `${api}/api/v1/documents/${fixture.loanId}/${fixture.document.id}/download`;
+    const [originalResponse, originalFile] = await Promise.all([
+      page.waitForResponse((r) => r.url() === originalPath && r.request().method() === "GET"),
+      page.waitForEvent("download"),
+      document.getByRole("button", { name: "Download", exact: true }).click(),
+    ]);
+    assert.equal(originalResponse.status(), 200);
+    assert.match(originalResponse.headers()["content-type"] ?? "", /^application\/pdf/i);
+    assert.equal(originalFile.suggestedFilename(), fixture.document.filename);
+    assert.deepEqual(await readFile((await originalFile.path())!), fixture.document.bytes);
+    console.log("PASS: the original PDF downloaded through the browser with the exact loan, document ID and bytes.");
+
+    await page.getByRole("tab", { name: "Overview", exact: true }).click();
     await page.getByRole("link", { name: "Open loan evidence packet setup" }).click();
     await page.getByRole("heading", { name: "Evidence Packets", exact: true }).waitFor();
     const packetPath = api + "/api/v1/evidence-packets/loan/" + fixture.loanId;
+    await page.getByRole("checkbox", { name: "Include document inventory" }).uncheck();
     const generated = page.waitForResponse((r) => r.url() === packetPath && r.request().method() === "POST");
     await page.getByRole("button", { name: "Generate packet", exact: true }).click();
-    assert.equal((await generated).status(), 201);
-    await page.getByText("Loan Evidence Packet — SYNTHETIC-002", { exact: true }).first().waitFor();
+    const generatedResponse = await generated;
+    assert.equal(generatedResponse.status(), 201);
+    assert.equal(generatedResponse.request().postDataJSON().includeDocuments, false);
+    const { record } = await generatedResponse.json() as { record: { id: string } };
+    assert.match(record.id, /^[a-f0-9-]{36}$/i);
+    // The API fixture already generated other packets with the same visible title.
+    const actions = page.getByRole("table", { name: "Evidence packet history" })
+      .locator(`[data-packet-id="${record.id}"]`);
+    for (const format of ["json", "html"] as const) {
+      const [response, file] = await Promise.all([
+        page.waitForResponse((r) => r.url() === `${api}/api/v1/evidence-packets/${record.id}/download?format=${format}`
+          && r.request().method() === "GET"),
+        page.waitForEvent("download"),
+        actions.getByRole("button", { name: format.toUpperCase(), exact: true }).click(),
+      ]);
+      assert.equal(response.status(), 200);
+      assert.equal(file.suggestedFilename(), `evidence-packet-${record.id}.${format}`);
+      const bytes = await readFile((await file.path())!, "utf8");
+      if (format === "json") {
+        const payload = JSON.parse(bytes);
+        assert.equal(payload.packetId, record.id);
+        assert.equal(payload.scope.loanId, fixture.loanId);
+        assert.equal(payload.scope.includeDocuments, false);
+        assert.deepEqual(payload.sections.find((section: { key: string }) => section.key === "documents")?.items, []);
+      } else {
+        assert.match(bytes, /^<!DOCTYPE html>/);
+        assert.ok(bytes.includes(`Packet ${record.id}`) && bytes.includes(fixture.loanId));
+        assert.ok(bytes.includes("Loan Evidence Packet — SYNTHETIC-002"));
+        assert.match(bytes, /<h3>Uploaded documents[^<]*<span class="badge">not_applicable<\/span><\/h3>\s*<p class="muted">No items\.<\/p>/);
+      }
+    }
+    console.log("PASS: JSON and HTML came from the exact generated packet and both honored the hidden inventory.");
+
 
     const other = await signIn(fixture.accounts[1]);
     const denied = other.waitForResponse((r) => r.url() === api + "/api/v1/loans/" + fixture.loanId && r.request().method() === "GET");

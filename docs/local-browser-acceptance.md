@@ -26,7 +26,9 @@ provider credentials, hosted test accounts, a tunnel, or actual borrower data.
 
 The browser must sign in as a fictional owner, follow the exact loan from the
 broker queue, show its required and optional transaction-log gaps, generate its
-working evidence packet, and confirm that a second brokerage cannot open the loan.
+working evidence packet, download its exact JSON and HTML with the inventory off,
+verify the original PDF bytes from the loan file, and confirm that a second
+brokerage cannot open the loan.
 The accompanying API fixture covers document bytes, stage rules, queue delivery
 handlers and JSON/HTML packet export against the same disposable database. The
 normal API-only command is unchanged when `MG_SYNTHETIC_BROWSER` is unset.

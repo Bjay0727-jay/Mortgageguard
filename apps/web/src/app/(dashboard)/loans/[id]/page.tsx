@@ -689,7 +689,7 @@ function LoanDetailWorkspace({ id }: { id: string }) {
               {checklist.filter((c) => c.documentId).map((c) => {
                 const stateOf = checklistRowState(c as any);
                 return (
-                  <li key={c.documentId} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                  <li key={c.documentId} data-document-id={c.documentId} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
                     <div className="min-w-0">
                       <p className="truncate text-sm font-medium text-[var(--gray-900)]">{c.fileName || c.displayName}</p>
                       <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--gray-500)]">
