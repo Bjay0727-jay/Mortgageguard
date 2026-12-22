@@ -52,7 +52,10 @@ async function main() {
     const kv = () => {
       const entries = new Map<string, string>();
       return {
-        get: async (key: string) => entries.get(key) ?? null,
+        get: async (key: string, type?: string) => {
+          const value = entries.get(key);
+          return value == null ? null : type === "json" ? JSON.parse(value) : value;
+        },
         put: async (key: string, value: string) => { entries.set(key, value); },
       };
     };
@@ -119,10 +122,27 @@ async function main() {
     await assert.rejects(worker.queue(batch(auditQueue, audit[0]), { ...env, AUDIT_QUEUE_NAME: undefined }), /No valid consumer mapping/);
     assert.equal(acknowledged, 0);
 
+    // Fail after a checklist write in the same transaction, then retry.
+    await sql.unsafe(`CREATE FUNCTION synthetic_stop_checklist() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF (SELECT count(*) FROM compliance_checks WHERE loan_id = NEW.loan_id) >= 1 THEN
+          RAISE EXCEPTION 'synthetic checklist interruption';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER synthetic_stop_checklist BEFORE INSERT ON compliance_checks
+        FOR EACH ROW EXECUTE FUNCTION synthetic_stop_checklist();`);
+    await worker.queue(batch(complianceQueue, compliance[0]), env);
+    const [interrupted] = await sql`SELECT count(*)::int AS total FROM compliance_checks WHERE loan_id = ${loan.id}`;
+    assert.equal(interrupted.total, 0, "An interrupted initialization must roll back all its rows");
+    assert.equal(acknowledged, 0);
+    assert.equal(retried, 1);
+    await sql.unsafe("DROP TRIGGER synthetic_stop_checklist ON compliance_checks; DROP FUNCTION synthetic_stop_checklist();");
+
     await worker.queue(batch(complianceQueue, compliance[0]), env);
     await worker.queue(batch(auditQueue, audit[0]), env);
     assert.equal(acknowledged, 2);
-    assert.equal(retried, 0);
+    assert.equal(retried, 1);
     const [checks] = await sql`SELECT count(*)::int AS total FROM compliance_checks WHERE loan_id = ${loan.id}`;
     const [loanCount] = await sql`SELECT docs_required FROM loans WHERE id = ${loan.id}`;
     assert.ok(checks.total > 0, "Rule-derived checks must exist on the saved loan");
@@ -133,7 +153,23 @@ async function main() {
       FROM loan_timeline WHERE loan_id = ${loan.id}`;
     assert.equal(timeline.creation, 1);
     assert.equal(timeline.audit, 1);
-    console.log("PASS: fresh sign-in, brokerage separation, and same-loan compliance checks and audit history through staging queue names.");
+    const [first] = await sql`SELECT id FROM compliance_checks WHERE loan_id = ${loan.id} ORDER BY id LIMIT 1`;
+    await sql`UPDATE compliance_checks SET result = 'pass', checked_at = NOW() WHERE id = ${first.id}`;
+    await Promise.all([
+      worker.queue(batch(complianceQueue, compliance[0]), env),
+      worker.queue(batch(complianceQueue, compliance[0]), env),
+      worker.queue(batch(auditQueue, audit[0]), env),
+      worker.queue(batch(auditQueue, audit[0]), env),
+    ]);
+    assert.equal(acknowledged, 6);
+    assert.equal(retried, 1);
+    const [replay] = await sql`SELECT
+      (SELECT count(*)::int FROM compliance_checks WHERE loan_id = ${loan.id}) AS total,
+      (SELECT count(DISTINCT required_document_id)::int FROM compliance_checks WHERE loan_id = ${loan.id}) AS distinct,
+      (SELECT result FROM compliance_checks WHERE id = ${first.id}) AS result,
+      (SELECT count(*)::int FROM loan_timeline WHERE loan_id = ${loan.id} AND event_type = 'loan.created') AS audit`;
+    assert.deepEqual(replay, { total: checks.total, distinct: checks.total, result: "pass", audit: 1 });
+    console.log(`PASS: two synthetic owners; interrupted checklist rolled back; concurrent replays preserved ${checks.total} unique checks, recorded progress, and one async audit row.`);
   } finally {
     await sql.end();
   }
