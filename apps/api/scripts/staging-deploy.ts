@@ -1,5 +1,5 @@
 /**
- * Private staging deploy: fictional data only. Run by .github/workflows/staging.yml.
+ * Private staging deploy: fictional data only. The --check-only mode performs GETs only.
  *
  * Runs only in a dedicated verified Free account with no live apps. It refuses
  * unverified provider destinations before any write. The web address stays off until
@@ -31,27 +31,45 @@ function need(name: string): string {
   return value;
 }
 const step = (message: string) => console.log(`==> ${message}`);
-const hide = (value: string) => { if (value) console.log(`::add-mask::${value}`); };
+const hide = (value: string) => { if (value && process.env.GITHUB_ACTIONS === "true") console.log(`::add-mask::${value}`); };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const args = process.argv.slice(2);
+const checkOnly = args.length === 1 && args[0] === "--check-only";
+if (args.length && !checkOnly) {
+  console.error("Unknown argument. Use --check-only for a read-only check.");
+  process.exit(1);
+}
+// The cloud-write path remains restricted to the explicitly approved workflow.
+if (!checkOnly && (process.env.GITHUB_ACTIONS !== "true" || process.env.GITHUB_EVENT_NAME !== "workflow_dispatch")) {
+  console.error("Use --check-only locally. Deployment requires the private staging workflow.");
+  process.exit(1);
+}
+function urlInput(name: string): URL {
+  const value = need(name);
+  try { return new URL(value); } catch { throw new Error(`Invalid URL in ${name}`); }
+}
 
 const token = need("STAGING_CLOUDFLARE_API_TOKEN");
 const account = need("STAGING_CLOUDFLARE_ACCOUNT_ID");
-const databaseUrl = new URL(need("STAGING_DATABASE_URL"));
-const emails = need("STAGING_ACCESS_EMAILS").split(",").map((email) => email.trim()).filter(Boolean);
+const databaseUrl = urlInput(checkOnly ? "STAGING_PREFLIGHT_DATABASE_ORIGIN" : "STAGING_DATABASE_URL");
+if (checkOnly && (databaseUrl.username || databaseUrl.password)) throw new Error("Do not provide credentials in the preflight database origin");
+const emails = checkOnly ? [] : need("STAGING_ACCESS_EMAILS").split(",").map((email) => email.trim()).filter(Boolean);
 const owners = [
-  { company: "Fictional Cedar Brokerage", name: "Cedar Test Owner", email: "cedar-owner@example.invalid", password: need("STAGING_CEDAR_PASSWORD") },
-  { company: "Fictional Elm Brokerage", name: "Elm Test Owner", email: "elm-owner@example.invalid", password: need("STAGING_ELM_PASSWORD") },
+  { company: "Fictional Cedar Brokerage", name: "Cedar Test Owner", email: "cedar-owner@example.invalid", password: checkOnly ? "" : need("STAGING_CEDAR_PASSWORD") },
+  { company: "Fictional Elm Brokerage", name: "Elm Test Owner", email: "elm-owner@example.invalid", password: checkOnly ? "" : need("STAGING_ELM_PASSWORD") },
 ];
 const storage = {
   STORAGE_ENDPOINT: need("STAGING_STORAGE_ENDPOINT"),
-  STORAGE_REGION: need("STAGING_STORAGE_REGION"),
-  STORAGE_ACCESS_KEY_ID: need("STAGING_STORAGE_ACCESS_KEY_ID"),
-  STORAGE_SECRET_ACCESS_KEY: need("STAGING_STORAGE_SECRET_ACCESS_KEY"),
+  STORAGE_REGION: checkOnly ? "" : need("STAGING_STORAGE_REGION"),
+  STORAGE_ACCESS_KEY_ID: checkOnly ? "" : need("STAGING_STORAGE_ACCESS_KEY_ID"),
+  STORAGE_SECRET_ACCESS_KEY: checkOnly ? "" : need("STAGING_STORAGE_SECRET_ACCESS_KEY"),
 };
 
 type Reply<T> = { success?: boolean; result: T; result_info?: { total_count?: number }; errors?: { code: number; message: string }[] };
 
 async function request<T>(method: string, route: string, body?: unknown): Promise<Reply<T>> {
+  if (checkOnly && method !== "GET") throw new Error("Read-only preflight does not permit writes");
   const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}${route}`, {
     method,
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -60,7 +78,8 @@ async function request<T>(method: string, route: string, body?: unknown): Promis
   const payload = await response.json().catch(() => ({})) as Reply<T>;
   if (!response.ok || !payload.success) {
     const reason = payload.errors?.map((error) => `${error.code} ${error.message}`).join("; ") || `status ${response.status}`;
-    throw new Error(`Cloudflare ${method} ${route.split("?")[0]} failed: ${reason}`);
+    throw new Error(checkOnly ? `Cloudflare inventory check failed (HTTP ${response.status})`
+      : `Cloudflare ${method} ${route.split("?")[0]} failed: ${reason}`);
   }
   return payload;
 }
@@ -80,7 +99,7 @@ function checkInputs() {
   if (need("STAGING_NO_CARD_ACCESS_VERIFIED") !== "yes") {
     throw new Error("No-card Access and Workers Free must be verified before deployment");
   }
-  assertStagingTarget({ account, database: databaseUrl, storage: new URL(storage.STORAGE_ENDPOINT) }, {
+  assertStagingTarget({ account, database: databaseUrl, storage: urlInput("STAGING_STORAGE_ENDPOINT") }, {
     account: need("STAGING_VERIFIED_FREE_ACCOUNT_ID"),
     databaseHost: need("STAGING_VERIFIED_NEON_HOST"),
     storageOrigin: need("STAGING_VERIFIED_STORAGE_ORIGIN"),
@@ -89,13 +108,15 @@ function checkInputs() {
     throw new Error("STAGING_DATABASE_URL must be a Neon Postgres connection string");
   }
   if (databaseUrl.hostname.includes("-pooler")) throw new Error("Use Neon's direct connection string, not the pooled one");
+  if (urlInput("STAGING_STORAGE_ENDPOINT").protocol !== "https:") throw new Error("STAGING_STORAGE_ENDPOINT must use https");
+  if (checkOnly) return;
   if (!emails.length || emails.some((email) => !/^[^@\s*]+@[^@\s*]+\.[^@\s*]+$/.test(email))) {
     throw new Error("STAGING_ACCESS_EMAILS must be full email addresses separated by commas");
   }
   if (owners.some((owner) => owner.password.length < 16) || owners[0].password === owners[1].password) {
     throw new Error("The two owner passwords must differ and have at least 16 characters");
   }
-  if (new URL(storage.STORAGE_ENDPOINT).protocol !== "https:") throw new Error("STAGING_STORAGE_ENDPOINT must use https");
+
 }
 
 async function prepareDatabase() {
@@ -258,7 +279,7 @@ async function proveSignedOutIsBlocked(origin: string) {
 }
 
 async function main() {
-  for (const value of [databaseUrl.hostname, databaseUrl.password, databaseUrl.username, new URL(storage.STORAGE_ENDPOINT).hostname, ...emails]) hide(value);
+  for (const value of [databaseUrl.hostname, databaseUrl.password, databaseUrl.username, urlInput("STAGING_STORAGE_ENDPOINT").hostname, ...emails]) hide(value);
   checkInputs();
 
   step("Checking the Cloudflare account");
@@ -274,6 +295,11 @@ async function main() {
 
   await refuseSharedDatabase();
   const hyperdrive = await verifiedHyperdrive();
+  if (checkOnly) {
+    step("Read-only target check passed. No database, storage, or Worker writes were attempted.");
+    return;
+  }
+
   step("Preparing the database and two fictional brokerages");
   await prepareDatabase();
   step("Checking the staging key-value stores and queues");
