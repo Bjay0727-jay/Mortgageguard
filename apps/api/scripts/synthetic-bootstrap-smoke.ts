@@ -123,6 +123,19 @@ async function main() {
     assert.equal(compliance.length, 1);
     assert.equal(audit.length, 1);
 
+    // Rules exist but no checklist delivery has happened. A packet is a working
+    // summary, never evidence that an empty checklist means the loan can advance.
+    const early = await request(`/evidence-packets/loan/${loan.id}`, { includeDocuments: false }, tokens[0]);
+    assert.equal(early.status, 201, "Working summary remains available during initialization");
+    const { packet: earlyPacket, record: earlyRecord } = await early.json() as any;
+    assert.ok(earlyPacket.blockers.some((b: { code: string }) => b.code === "loan_checklist_unconfirmed"));
+    assert.equal(earlyPacket.sections.find((s: { key: string }) => s.key === "stage_gate").items[0].canAdvance, false);
+    for (const format of ["json", "html"]) {
+      const response = await request(`/evidence-packets/${earlyRecord.id}/download?format=${format}`, undefined, tokens[0]);
+      assert.equal(response.status, 200);
+      assert.ok((await response.text()).includes("Compliance checklist is not yet confirmed"));
+    }
+
     let acknowledged = 0;
     let retried = 0;
     const batch = (queue: string, body: ComplianceEvent | AuditEvent) => ({
@@ -299,6 +312,7 @@ async function main() {
       for (const includeDocuments of [true, false]) {
         const { packet, record } = await read(await request(`/evidence-packets/loan/${assigned.id}`, { includeDocuments }, cedar), 201, "Loan packet");
         assert.equal(packet.scope.loanId, assigned.id);
+        assert.ok(!packet.blockers.some((b: { code: string }) => b.code === "loan_checklist_unconfirmed"));
         const inventory = packet.sections.find((section: { key: string }) => section.key === "documents");
         assert.equal(inventory.items.length, includeDocuments ? gate.unsatisfied.length : 0);
         packetIds.push(record.id);

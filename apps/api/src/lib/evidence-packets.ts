@@ -227,6 +227,7 @@ export interface LoanPacketInput {
   citations: Array<{ rule: string; citation?: string | null; sourceUrl?: string | null }>;
   auditTrail?: unknown[];
   rulesLoaded: boolean;
+  expectedChecklistSize?: number;
 }
 
 export function buildLoanEvidencePacket(input: LoanPacketInput): EvidencePacketPayload {
@@ -253,6 +254,14 @@ export function buildLoanEvidencePacket(input: LoanPacketInput): EvidencePacketP
   const invalid = input.checklist.filter((c) => c.status === "invalid");
   const clBlockers: PacketBlocker[] = [];
   const clWarnings: PacketWarning[] = [];
+  const uniqueChecks = new Set(input.checklist.map((check) => check.documentType)).size;
+  const checklistConfirmed = input.rulesLoaded && uniqueChecks > 0 &&
+    uniqueChecks >= (input.expectedChecklistSize ?? 0);
+  if (!checklistConfirmed) clBlockers.push({
+    code: "loan_checklist_unconfirmed",
+    message: "Compliance checklist is not yet confirmed. Check that the rules are loaded and retry after checklist processing finishes.",
+    section: "checklist",
+  });
   if (missing.length > 0) clBlockers.push({ code: "loan_required_document_missing", message: `${missing.length} required document(s) missing.`, section: "checklist" });
   if (invalid.length > 0) clBlockers.push({ code: "invalid_document", message: `${invalid.length} document(s) have an invalid/rejected/expired status.`, section: "checklist", severity: "critical" });
   if (optionalMissing.length > 0) clWarnings.push({ code: "optional_document_missing", message: `${optionalMissing.length} optional document(s) missing.`, section: "checklist" });
@@ -273,8 +282,10 @@ export function buildLoanEvidencePacket(input: LoanPacketInput): EvidencePacketP
 
   // Stage gate
   const gateBlockers: PacketBlocker[] = [];
+  if (!checklistConfirmed) gateBlockers.push({ code: "loan_gate_checklist_unconfirmed", message: "Stage readiness cannot be confirmed until the compliance checklist is available.", section: "stage_gate" });
   if (input.gate && !input.gate.canAdvance) gateBlockers.push({ code: "loan_gate_blocked", message: `Stage gate is blocked: ${(input.gate.unsatisfied ?? input.gate.blockers ?? []).join(", ") || "unsatisfied requirements"}.`, section: "stage_gate", severity: "critical" });
-  const gateItems = input.gate ? [{ status: input.gate.canAdvance ? "complete" : "blocked", canAdvance: input.gate.canAdvance, unsatisfied: input.gate.unsatisfied ?? [], blockers: input.gate.blockers ?? [] }] : [];
+  const canAdvance = checklistConfirmed && input.gate?.canAdvance === true;
+  const gateItems = input.gate || !checklistConfirmed ? [{ status: canAdvance ? "complete" : "blocked", canAdvance, unsatisfied: input.gate?.unsatisfied ?? [], blockers: input.gate?.blockers ?? [] }] : [];
   sections.push({ key: "stage_gate", title: "Stage gate readiness", status: sectionStatus(gateItems, gateBlockers, []), items: gateItems, blockers: gateBlockers });
 
   // Tasks

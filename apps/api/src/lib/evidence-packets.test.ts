@@ -61,6 +61,26 @@ describe("buildLoanEvidencePacket", () => {
     expect(p.warnings.some((w) => w.code === "optional_document_missing")).toBe(true);
   });
 
+  it("does not confirm a stage gate before checklist processing", () => {
+    const p = buildLoanEvidencePacket(loanInput({ checklist: [] }));
+    expect(section(p, "checklist")).toMatchObject({ status: "blocked" });
+    expect(p.blockers).toEqual(expect.arrayContaining([expect.objectContaining({ code: "loan_checklist_unconfirmed" })]));
+    expect(section(p, "stage_gate").items[0]).toMatchObject({ status: "blocked", canAdvance: false });
+  });
+
+  it("does not count duplicate checklist entries toward expected coverage", () => {
+    const [check] = loanInput().checklist;
+    const p = buildLoanEvidencePacket(loanInput({ checklist: [check, check], expectedChecklistSize: 2 }));
+    expect(section(p, "stage_gate").items[0]).toMatchObject({ canAdvance: false });
+  });
+
+  it("preserves a clear gate once the required checklist is confirmed", () => {
+    const [check] = loanInput().checklist;
+    const p = buildLoanEvidencePacket(loanInput({ checklist: [check], expectedChecklistSize: 1 }));
+    expect(p.blockers.some((b) => b.code === "loan_checklist_unconfirmed")).toBe(false);
+    expect(section(p, "stage_gate").items[0]).toMatchObject({ canAdvance: true });
+  });
+
   it("includes transaction-log completeness", () => {
     const p = buildLoanEvidencePacket(loanInput());
     expect(section(p, "transaction_log").items[0]).toMatchObject({ status: "missing", completeness: "missing_fields" });
