@@ -381,6 +381,15 @@ async function main() {
       const moves = await sql`SELECT performed_by FROM loan_timeline WHERE loan_id = ${assigned.id} AND event_type = 'loan.stage_advanced'`;
       assert.equal(moves.length, 1);
       assert.equal(moves[0].performed_by, staffOf(companyIds[0]));
+
+      if (process.env.MG_SYNTHETIC_BROWSER === "1") {
+        const { runSyntheticBrowser } = await import("./synthetic-browser");
+        await runSyntheticBrowser({
+          accounts,
+          loanId: assigned.id,
+          fetch: (request) => invoke(() => worker.fetch(request, env)),
+        });
+      }
     }
   } finally {
     await sql.end();
