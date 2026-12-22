@@ -178,9 +178,39 @@ export function deriveTxLogFields(loan: TxLogLoanLike): TxLogField[] {
   return raw.map((f) => ({ key: f.key, label: f.label, value: present(f.value) ? String(f.value) : "", present: present(f.value), conditional: f.conditional }));
 }
 
-export function txLogMissingFields(loan: TxLogLoanLike): TxLogField[] {
-  // Conditional fields (cash-out) are not counted as "missing" when empty.
-  return deriveTxLogFields(loan).filter((f) => !f.present && !f.conditional);
+// Keys reported by the API when a field is currently required and missing.
+const TRANSACTION_LOG_REQUIRED_KEYS: Readonly<Record<string, string>> = {
+  loanNumber: "loan_number",
+  applicantName: "applicant_name",
+  applicationDate: "application_date",
+  propertyStreet: "property_address",
+  loanPurpose: "loan_purpose",
+  loanProduct: "loan_product",
+  loanType: "loan_type",
+  lienPosition: "lien_position",
+  occupancyType: "occupancy_type",
+  status: "status",
+  closingDate: "closing_date",
+  originatorName: "loan_originator_name",
+  originatorNmls: "originator_nmls_id",
+};
+
+export type TxLogReview =
+  | { status: "loading" | "unavailable" }
+  | { status: "ready"; missingFields: readonly string[]; overdue: boolean };
+
+export function summarizeTransactionLog(loan: TxLogLoanLike, review: TxLogReview) {
+  const missing = review.status === "ready" ? new Set(review.missingFields) : null;
+  const fields = deriveTxLogFields(loan).map((field) => ({
+    ...field,
+    requiredMissing: missing?.has(TRANSACTION_LOG_REQUIRED_KEYS[field.key] ?? "") === true,
+  }));
+  const requiredCount = missing?.size ?? null;
+  const additionalBlankCount = missing
+    ? fields.filter((field) => !field.present && !field.conditional && !field.requiredMissing).length
+    : null;
+  return { fields, requiredCount, additionalBlankCount,
+    overdue: review.status === "ready" && review.overdue };
 }
 
 // ── Stage gate ──

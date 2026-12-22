@@ -6,7 +6,7 @@ import {
   filterTasks,
   isTaskOverdue,
   deriveTxLogFields,
-  txLogMissingFields,
+  summarizeTransactionLog,
   splitGateReadiness,
   validateNote,
   timelineEventLabel,
@@ -75,14 +75,37 @@ describe("filterTasks", () => {
 });
 
 describe("transaction-log fields", () => {
-  it("derives all 21 fields and flags missing required ones", () => {
+  it("derives all 21 displayed fields", () => {
     const fields = deriveTxLogFields({ loan_number: "TX-1", borrower_last_name: "Lee", borrower_first_name: "Sam", property_state: "TX" });
     expect(fields.length).toBe(21);
     expect(fields.find((f) => f.key === "applicantName")?.value).toBe("Lee, Sam");
-    const missing = txLogMissingFields({ loan_number: "TX-1" });
-    // cash-out (conditional) is never counted as missing
-    expect(missing.some((f) => f.key === "texasCashOut")).toBe(false);
-    expect(missing.some((f) => f.key === "propertyStreet")).toBe(true);
+  });
+  it("uses API-required gaps rather than treating all blank fields as required", () => {
+    const loan = {
+      loan_number: "TX-1", borrower_last_name: "Lee", borrower_first_name: "Sam",
+      application_date: "2026-12-22", property_address: "1 Fictional Lane",
+      property_city: "Example City", property_state: "TX", property_zip: "00000",
+      loan_purpose: "purchase", loan_product: "conventional", loan_type: "fixed",
+      lien_position: "first", occupancy_type: "primary", status: "processing",
+    };
+    const missingFields = ["loan_originator_name", "originator_nmls_id"];
+    const beforeClosing = summarizeTransactionLog(loan, { status: "ready", missingFields, overdue: false });
+    expect(beforeClosing.requiredCount).toBe(2);
+    expect(beforeClosing.additionalBlankCount).toBe(5);
+    expect(beforeClosing.fields.filter((f) => f.requiredMissing).map((f) => f.key)).toEqual(["originatorName", "originatorNmls"]);
+    const atClosing = summarizeTransactionLog({ ...loan, status: "closing" },
+      { status: "ready", missingFields: [...missingFields, "closing_date"], overdue: false });
+    expect(atClosing.requiredCount).toBe(3);
+    expect(atClosing.additionalBlankCount).toBe(4);
+    expect(atClosing.fields.find((f) => f.key === "closingDate")?.requiredMissing).toBe(true);
+    expect(atClosing.fields.find((f) => f.key === "texasCashOut")?.requiredMissing).toBe(false);
+  });
+  it("keeps unconfirmed data distinct from confirmed zero gaps and preserves overdue", () => {
+    for (const status of ["loading", "unavailable"] as const) {
+      expect(summarizeTransactionLog({}, { status }).requiredCount).toBeNull();
+    }
+    expect(summarizeTransactionLog({}, { status: "ready", missingFields: [], overdue: true }))
+      .toMatchObject({ requiredCount: 0, overdue: true });
   });
   it("maps Texas cash-out classification", () => {
     expect(deriveTxLogFields({ texas_cashout_type: "tx_50a6" }).find((f) => f.key === "texasCashOut")?.value).toBe("50(a)(6)");
