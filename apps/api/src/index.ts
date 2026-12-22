@@ -27,6 +27,7 @@ import { userRoutes } from "./routes/users";
 import { processComplianceEvent } from "./services/compliance-engine";
 import { processAuditEvent } from "./services/audit-trail";
 import { AppError } from "./lib/errors";
+import { withStorage } from "./lib/s3-storage";
 
 // ─── App Setup ───
 const app = new Hono<{ Bindings: Env }>();
@@ -110,7 +111,7 @@ app.onError((err, c) => {
 // ─── Export for Workers ───
 export default {
   // HTTP handler
-  fetch: app.fetch,
+  fetch: (request: Request, env: Env, ctx?: ExecutionContext) => app.fetch(request, withStorage(env), ctx),
 
   // Queue consumer: route by physical queue, never acknowledge unhandled work
   async queue(batch: MessageBatch<ComplianceEvent | AuditEvent>, env: Env): Promise<void> {
