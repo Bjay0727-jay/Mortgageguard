@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
-import postgres from "postgres";
+import { connectWithArrays } from "../lib/db";
 import type { Env } from "../env";
 import { requireCapability } from "../middleware/auth";
 import { tryCreateOutboxEvent } from "../lib/outbox";
@@ -9,7 +9,7 @@ import { tryCreateOutboxEvent } from "../lib/outbox";
 export const companyRoutes = new Hono<{ Bindings: Env }>();
 
 function db(env: Env) {
-  return postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  return connectWithArrays(env);
 }
 
 function serialize(row: any) {

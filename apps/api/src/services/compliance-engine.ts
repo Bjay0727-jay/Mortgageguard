@@ -100,6 +100,27 @@ export async function generateChecklist(
   const cached = await env.RULE_CACHE.get(cacheKey.checklist(loanId), "json");
   if (cached) return cached as ChecklistItem[];
 
+  const checklist = await resolveChecklist(propertyState, loanType, loanPurpose, loanProduct, env);
+
+  // Cache the resolved checklist
+  await env.RULE_CACHE.put(
+    cacheKey.checklist(loanId),
+    JSON.stringify(checklist),
+    { expirationTtl: CACHE_TTL_SECONDS }
+  );
+
+  return checklist;
+}
+
+// Uncached rule resolution. Persisted compliance checks are built from this, so
+// a checklist cached before a correction or a rules load can't be written back.
+async function resolveChecklist(
+  propertyState: string,
+  loanType: string,
+  loanPurpose: string,
+  loanProduct: string,
+  env: Env
+): Promise<ChecklistItem[]> {
   const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
 
   // Single query: join state_rules + required_documents, filtered by loan attributes
@@ -135,13 +156,6 @@ export async function generateChecklist(
       checklist.push(item as ChecklistItem);
     }
   }
-
-  // Cache the resolved checklist
-  await env.RULE_CACHE.put(
-    cacheKey.checklist(loanId),
-    JSON.stringify(checklist),
-    { expirationTtl: CACHE_TTL_SECONDS }
-  );
 
   return checklist;
 }
@@ -208,6 +222,16 @@ export async function evaluateGate(
 ): Promise<GateResult> {
   const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
 
+  const [loan] = await sql`SELECT property_state, loan_purpose, loan_product, loan_type, lien_position, texas_cashout_type, company_id FROM loans WHERE id = ${loanId}`;
+
+  // Checks are normally created by the loan.created queue job. If it hasn't run
+  // (delayed, lost, or it ran before rules were loaded) create them now, so a
+  // loan can't pass the gate just because its requirements aren't recorded yet.
+  if (loan) {
+    const [existingCheck] = await sql`SELECT id FROM compliance_checks WHERE loan_id = ${loanId} LIMIT 1`;
+    if (!existingCheck) await initializeComplianceChecks(loanId, loan.company_id, env);
+  }
+
   // Mandatory required documents gating this stage.
   const gateRequirements = await sql`
     SELECT
@@ -243,7 +267,6 @@ export async function evaluateGate(
   // disclosure) have no required_documents row, so they must be gated here too —
   // otherwise a loan could advance without uploading a newly-required document.
   let conditionalReqs: GateRequirementRow[] = [];
-  const [loan] = await sql`SELECT property_state, loan_purpose, loan_product, loan_type, lien_position, texas_cashout_type, company_id FROM loans WHERE id = ${loanId}`;
   if (loan) {
     const [company] = await sql`SELECT entity_type FROM companies WHERE id = ${loan.company_id}`;
     const present = new Set((gateRequirements as unknown as GateRequirementRow[]).map((r) => r.documentType));
@@ -354,26 +377,24 @@ export async function calculateScore(
 }
 
 // ─── Initialize Compliance Checks ───
-// Called when a loan is created: generates pending checks for all checklist items
+// Creates any missing pending checks for the loan's CURRENT attributes. They are
+// read under the row lock rather than taken from the queue message, so a delayed
+// job can't restore requirements from before the loan was corrected.
 export async function initializeComplianceChecks(
   loanId: string,
   companyId: string,
-  propertyState: string,
-  loanType: string,
-  loanPurpose: string,
-  loanProduct: string,
   env: Env
 ): Promise<number> {
-  const checklist = await generateChecklist(loanId, propertyState, loanType, loanPurpose, loanProduct, env);
   const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
   try {
     return await sql.begin(async (transaction) => {
       // postgres.js transactions are callable tags at runtime.
-      const tx = transaction as unknown as (parts: TemplateStringsArray, ...params: (string | number | null)[]) => Promise<Record<string, unknown>[]>;
+      const tx = transaction as unknown as (parts: TemplateStringsArray, ...params: (string | number | null)[]) => Promise<Record<string, string>[]>;
       // Serialize initialization for this loan, including concurrent redeliveries.
-      const [loan] = await tx`SELECT id FROM loans
+      const [loan] = await tx`SELECT property_state, loan_type, loan_purpose, loan_product FROM loans
         WHERE id = ${loanId} AND company_id = ${companyId} FOR UPDATE`;
       if (!loan) throw new Error("Checklist creation event has no matching loan");
+      const checklist = await resolveChecklist(loan.property_state, loan.loan_type, loan.loan_purpose, loan.loan_product, env);
 
       for (const item of checklist) {
         await tx`
@@ -400,8 +421,7 @@ export async function initializeComplianceChecks(
 export async function processComplianceEvent(event: ComplianceEvent, env: Env): Promise<void> {
   switch (event.type) {
     case "loan.created": {
-      const { propertyState, loanType, loanPurpose, loanProduct } = event.payload as any;
-      await initializeComplianceChecks(event.loanId, event.companyId, propertyState, loanType, loanPurpose, loanProduct, env);
+      await initializeComplianceChecks(event.loanId, event.companyId, env);
       break;
     }
     case "document.uploaded":

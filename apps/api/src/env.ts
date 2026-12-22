@@ -50,4 +50,6 @@ export interface AuditEvent {
   details: Record<string, unknown>;
   ipAddress: string;
   timestamp: string;
+  // Set when delivered from event_outbox; makes redelivery idempotent.
+  outboxId?: string;
 }

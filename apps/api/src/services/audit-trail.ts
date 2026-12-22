@@ -27,6 +27,11 @@ export async function processAuditEvent(event: AuditEvent, env: Env): Promise<vo
           return true;
         });
         if (!recorded) return;
+      } else if (event.outboxId) {
+        // Outbox delivery is at-least-once: reuse the outbox id as the row id.
+        await sql`INSERT INTO loan_timeline (id, loan_id, event_type, description, metadata, performed_by)
+          VALUES (${event.outboxId}, ${event.entityId}, ${event.type}, ${event.action}, ${values}, ${event.userId})
+          ON CONFLICT (id) DO NOTHING`;
       } else {
         await sql`INSERT INTO loan_timeline (loan_id, event_type, description, metadata, performed_by)
           VALUES (${event.entityId}, ${event.type}, ${event.action}, ${values}, ${event.userId})`;

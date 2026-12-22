@@ -21,7 +21,8 @@ const UNAVAILABLE_ASSIGNEE = "e05b8cc2-20d2-48f0-b29d-35af6a4d7f64";
 const state: State = { loans: [], rulesDocs: [], checks: [], docs: [], tasks: [], entityType: "broker", licenseStates: ["TX"], rulesLoaded: false };
 
 vi.mock("postgres", () => ({
-  default: vi.fn(() => async (strings: TemplateStringsArray, ...values: any[]) => {
+  default: vi.fn(() => {
+  const sql = async (strings: TemplateStringsArray, ...values: any[]) => {
     const q = strings.join("?").replace(/\s+/g, " ").trim();
 
     // generateChecklist join
@@ -76,6 +77,7 @@ vi.mock("postgres", () => ({
     // evaluateGate: rules-derived requirements + waived + loan/company for conditional gating
     if (q.includes("FROM compliance_checks cc JOIN required_documents rd")) return [];
     if (q.includes("required_document_id FROM compliance_checks WHERE loan_id = ? AND result IN ('waived', 'na')")) return [];
+    if (q.includes("SELECT property_state, loan_type, loan_purpose, loan_product FROM loans")) return state.loans.filter((l) => l.id === values[0]);
     if (q.includes("SELECT property_state, loan_purpose, loan_product, loan_type, lien_position, texas_cashout_type, company_id FROM loans")) {
       const l = state.loans[0];
       return l ? [{ property_state: l.property_state, loan_purpose: l.loan_purpose, loan_product: l.loan_product, loan_type: l.loan_type, lien_position: l.lien_position, texas_cashout_type: l.texas_cashout_type, company_id: l.company_id }] : [];
@@ -113,6 +115,8 @@ vi.mock("postgres", () => ({
 
     if (q.includes("INSERT INTO loan_timeline")) return [];
     return [];
+  };
+  return Object.assign(sql, { begin: (run: (tx: typeof sql) => unknown) => run(sql), end: async () => {} });
   }),
 }));
 
@@ -171,6 +175,15 @@ describe("loan creation", () => {
     expect(res.status).toBe(400);
     expect(state.loans).toHaveLength(0);
     expect((env.COMPLIANCE_QUEUE as any).messages).toHaveLength(0);
+  });
+
+  it("does not return another brokerage's compliance score, cached or not", async () => {
+    state.loans = [{ id: "loan-1", company_id: "company-1" }];
+    const env = createMockEnv();
+    const other = { Authorization: `Bearer ${await token("company_admin", "company-2")}` };
+    expect((await app().request("/api/v1/loans/loan-1/score", { headers: other }, env)).status).toBe(404);
+    expect((await app().request("/api/v1/loans/loan-1/score", { headers: await auth("company_admin") }, env)).status).toBe(200);
+    expect((await app().request("/api/v1/loans/loan-1/score", { headers: other }, env)).status).toBe(404);
   });
 
   it("rejects unavailable staff when editing a loan without emitting writes", async () => {

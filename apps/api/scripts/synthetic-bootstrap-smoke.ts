@@ -57,27 +57,37 @@ async function main() {
           return value == null ? null : type === "json" ? JSON.parse(value) : value;
         },
         put: async (key: string, value: string) => { entries.set(key, value); },
+        delete: async (key: string) => { entries.delete(key); },
       };
     };
+    const bucket = () => {
+      const objects = new Map<string, BodyInit>();
+      return {
+        get: async (key: string) => objects.has(key) ? { body: objects.get(key) } : null,
+        put: async (key: string, value: BodyInit) => { objects.set(key, value); },
+      };
+    };
+    // Every request opens its own clients; release them so one run stays within max_connections.
+    const appUrl = `${url.href}?idle_timeout=1`;
     const complianceQueue = "mortgageguard-staging-compliance";
     const auditQueue = "mortgageguard-staging-audit";
     const complianceMessages: ComplianceEvent[] = [];
     const auditMessages: AuditEvent[] = [];
     const env = {
-      HYPERDRIVE: { connectionString: url.href },
+      HYPERDRIVE: { connectionString: appUrl },
       JWT_SECRET: randomBytes(32).toString("base64url"),
       ENVIRONMENT: "staging",
       COMPLIANCE_QUEUE_NAME: complianceQueue,
       AUDIT_QUEUE_NAME: auditQueue,
-      SESSIONS: kv(), RULE_CACHE: kv(),
+      SESSIONS: kv(), RULE_CACHE: kv(), DOCUMENTS: bucket(), EXPORTS: bucket(),
       COMPLIANCE_QUEUE: { send: async (event: ComplianceEvent) => { complianceMessages.push(event); } },
       AUDIT_QUEUE: { send: async (event: AuditEvent) => { auditMessages.push(event); } },
     } as unknown as Env;
-    const request = (path: string, body?: object, token?: string) =>
+    const request = (path: string, body?: object, token?: string, method = body ? "POST" : "GET") =>
       worker.fetch(new Request("http://localhost/api/v1" + path, {
-        method: body ? "POST" : "GET",
-        headers: { ...(body && { "content-type": "application/json" }), ...(token && { authorization: `Bearer ${token}` }) },
-        ...(body && { body: JSON.stringify(body) }),
+        method,
+        headers: { ...(body && !(body instanceof FormData) && { "content-type": "application/json" }), ...(token && { authorization: `Bearer ${token}` }) },
+        ...(body && { body: body instanceof FormData ? body : JSON.stringify(body) }),
       }), env);
     const tokens: string[] = [];
     for (const [i, a] of accounts.entries()) {
@@ -169,7 +179,124 @@ async function main() {
       (SELECT result FROM compliance_checks WHERE id = ${first.id}) AS result,
       (SELECT count(*)::int FROM loan_timeline WHERE loan_id = ${loan.id} AND event_type = 'loan.created') AS audit`;
     assert.deepEqual(replay, { total: checks.total, distinct: checks.total, result: "pass", audit: 1 });
+
+    await intakeToExport();
     console.log(`PASS: two synthetic owners; interrupted checklist rolled back; concurrent replays preserved ${checks.total} unique checks, recorded progress, and one async audit row.`);
+    console.log("PASS: intake to audit export, stage gate, corrected-loan replay, outbox delivery, and brokerage isolation.");
+
+    // One fictional loan from guided intake through JSON/HTML audit packets.
+    async function intakeToExport() {
+      const [cedar, elm] = tokens;
+      const read = async <T = any>(response: Response, status: number, label: string): Promise<T> => {
+        const payload = await response.json() as any;
+        assert.equal(response.status, status, `${label}: ${payload.error ?? "unexpected status"}`);
+        return payload;
+      };
+      const deliver = async (queue: string, messages: (ComplianceEvent | AuditEvent)[]) => {
+        const before = retried;
+        for (const body of messages.splice(0)) await worker.queue(batch(queue, body), env);
+        assert.equal(retried, before, `Every ${queue} message must be handled`);
+      };
+      complianceMessages.length = 0;
+      auditMessages.length = 0;
+
+      // Postgres arrays round-trip as arrays, not "{TX,FL}".
+      const saved = await read(await request("/company/settings", { licenseStates: ["TX", "FL"] }, cedar, "PATCH"), 200, "Save licensed states");
+      assert.deepEqual(saved.company.licenseStates, ["TX", "FL"]);
+      const context = await read(await request("/loans/new/context", undefined, cedar), 200, "Intake settings");
+      assert.deepEqual(context.licensedStates, ["TX", "FL"]);
+      assert.deepEqual(context.ruleLoadStatus, { TX: true, FL: false });
+
+      const staff = await sql`SELECT id, company_id FROM users`;
+      const staffOf = (companyId: string) => staff.find((row) => row.company_id === companyId)!.id as string;
+      const intake = {
+        borrowerFirstName: "Example", borrowerLastName: "Borrower", propertyAddress: "2 Fictional Lane",
+        propertyCity: "Example City", propertyState: "TX", propertyZip: "00000", loanPurpose: "purchase",
+        loanProduct: "conventional", loanType: "fixed", lienPosition: "first", occupancyType: "primary",
+      };
+      await read(await request("/loans", { ...intake, loanNumber: "SYNTHETIC-X", processorUserId: staffOf(companyIds[1]) }, cedar), 400, "Other brokerage's staff");
+      const { loan: assigned } = await read(await request("/loans", { ...intake, loanNumber: "SYNTHETIC-002", processorUserId: staffOf(companyIds[0]) }, cedar), 201, "Assigned intake");
+      assert.equal(assigned.processor_user_id, staffOf(companyIds[0]));
+
+      // The queue job has not run: the gate must still see the requirements.
+      const gate = await read(await request(`/loans/${assigned.id}/gate/processing`, undefined, cedar), 200, "Gate preview");
+      assert.equal(gate.canAdvance, false);
+      assert.ok(gate.unsatisfied.length > 1);
+      await read(await request(`/loans/${assigned.id}/advance`, { targetStage: "processing" }, cedar), 400, "Advance without documents");
+      await deliver(complianceQueue, complianceMessages);
+      const [unique] = await sql`SELECT count(*)::int AS total, count(DISTINCT required_document_id)::int AS distinct FROM compliance_checks WHERE loan_id = ${assigned.id}`;
+      assert.equal(unique.total, checks.total);
+      assert.equal(unique.distinct, checks.total);
+
+      // Upload what the gate asks for, then the permitted move succeeds.
+      const pdf = "%PDF-1.4 fictional document";
+      let documentId = "";
+      for (const { documentType } of gate.unsatisfied) {
+        const form = new FormData();
+        form.set("file", new File([pdf], "fictional.pdf", { type: "application/pdf" }));
+        form.set("documentType", documentType);
+        documentId = (await read(await request(`/documents/upload/${assigned.id}`, form, cedar), 201, "Upload")).document.id;
+      }
+      const download = await request(`/documents/${assigned.id}/${documentId}/download`, undefined, cedar);
+      assert.equal(download.status, 200);
+      assert.equal(await download.text(), pdf);
+      await read(await request(`/loans/${assigned.id}/advance`, { targetStage: "processing" }, cedar), 200, "Permitted advance");
+      await deliver(complianceQueue, complianceMessages);
+      await deliver(auditQueue, auditMessages);
+
+      const history = await read(await request(`/loans/${assigned.id}/timeline?type=documents`, undefined, cedar), 200, "Filtered history");
+      assert.ok(history.events.length >= gate.unsatisfied.length);
+      assert.ok(history.events.every((event: { event_type: string }) => event.event_type.includes("document")));
+
+      // Audit packets, with the document inventory shown and hidden.
+      const packetIds: string[] = [];
+      for (const includeDocuments of [true, false]) {
+        const { packet, record } = await read(await request(`/evidence-packets/loan/${assigned.id}`, { includeDocuments }, cedar), 201, "Loan packet");
+        assert.equal(packet.scope.loanId, assigned.id);
+        const inventory = packet.sections.find((section: { key: string }) => section.key === "documents");
+        assert.equal(inventory.items.length, includeDocuments ? gate.unsatisfied.length : 0);
+        packetIds.push(record.id);
+      }
+      for (const format of ["json", "html"]) {
+        const file = await request(`/evidence-packets/${packetIds[0]}/download?format=${format}`, undefined, cedar);
+        assert.equal(file.status, 200);
+        assert.ok((await file.text()).includes("SYNTHETIC-002"));
+      }
+      // Creates the program catalog so the packet covers real program rows.
+      await read(await request("/programs/bootstrap", {}, cedar), 200, "Program catalog");
+      const { packet: programs } = await read(await request("/evidence-packets/programs", {}, cedar), 201, "Program packet");
+      assert.ok(programs.sections.length > 0);
+      const { packet: exam } = await read(await request("/evidence-packets/examination", { loanIds: [assigned.id] }, cedar), 201, "Examination packet");
+      assert.deepEqual(exam.company.licensedStates, ["TX", "FL"]);
+
+      // The other brokerage gets nothing for the same identifiers.
+      for (const path of [`/loans/${assigned.id}`, `/loans/${assigned.id}/score`, `/loans/${assigned.id}/timeline`,
+        `/documents/${assigned.id}/${documentId}/download`, `/evidence-packets/${packetIds[0]}/download`]) {
+        assert.equal((await request(path, undefined, elm)).status, 404, `Brokerage isolation: ${path}`);
+      }
+      assert.equal((await request(`/evidence-packets/loan/${assigned.id}`, {}, elm)).status, 404);
+
+      // Correct a loan before its creation job runs: old requirements stay gone.
+      const { loan: corrected } = await read(await request("/loans", { ...intake, loanNumber: "SYNTHETIC-003", loanPurpose: "home_equity_50a6" }, cedar), 201, "Loan to correct");
+      await read(await request(`/loans/${corrected.id}`, { loanPurpose: "purchase" }, cedar, "PATCH"), 200, "Correction");
+      await deliver(complianceQueue, complianceMessages);
+      const [afterCorrection] = await sql`SELECT count(*)::int AS total,
+        count(*) FILTER (WHERE rd.document_type = 'tx_home_equity_disclosure')::int AS stale
+        FROM compliance_checks cc JOIN required_documents rd ON rd.id = cc.required_document_id WHERE cc.loan_id = ${corrected.id}`;
+      assert.deepEqual(afterCorrection, { total: checks.total, stale: 0 });
+
+      // Outbox events are recorded, delivered once, and attributed to a person.
+      await deliver(auditQueue, auditMessages);
+      const { summary } = await read(await request("/outbox/process", {}, cedar), 200, "Outbox");
+      assert.ok(summary.processed > 0);
+      assert.equal(summary.processed, summary.claimed);
+      const redelivered = [...auditMessages];
+      await deliver(auditQueue, auditMessages);
+      await deliver(auditQueue, redelivered);
+      const moves = await sql`SELECT performed_by FROM loan_timeline WHERE loan_id = ${assigned.id} AND event_type = 'loan.stage_advanced'`;
+      assert.equal(moves.length, 1);
+      assert.equal(moves[0].performed_by, staffOf(companyIds[0]));
+    }
   } finally {
     await sql.end();
   }

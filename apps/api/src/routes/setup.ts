@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
-import postgres from "postgres";
+import { connectWithArrays } from "../lib/db";
 import type { Env } from "../env";
 import { requireCapability } from "../middleware/auth";
 import { computeRulesStatus, type RulesStatus } from "../lib/rules-status";
@@ -12,7 +12,7 @@ import { tryCreateOutboxEvent } from "../lib/outbox";
 export const setupRoutes = new Hono<{ Bindings: Env }>();
 
 function db(env: Env) {
-  return postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  return connectWithArrays(env);
 }
 
 const PROGRAM_NEEDS_WORK = ["missing", "incomplete", "overdue", "source_review_due", "review_due"];

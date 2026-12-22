@@ -5,10 +5,11 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
-import postgres from "postgres";
+import type postgres from "postgres";
 import type { Env } from "../env";
 import { evaluateGate, calculateScore, generateChecklist } from "../services/compliance-engine";
 import { requireCapability } from "../middleware/auth";
+import { connectWithArrays } from "../lib/db";
 import { hasCapability } from "@mortgageguard/shared";
 import { deriveConditionalDocuments } from "../lib/loan-conditional-docs";
 import { deriveTransactionLogCompleteness } from "../lib/transaction-log-integrity";
@@ -178,7 +179,7 @@ async function syncAutoTasks(sql: any, loan: any, env: Env, actorUserId: string 
 // ─── GET /api/v1/loans — List loans for company ───
 loanRoutes.get("/", async (c) => {
   const user = c.get("user");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
 
   const status = c.req.query("status");
   const state = c.req.query("state");
@@ -240,7 +241,7 @@ function hasActiveLoanAssignees(
 loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createLoanSchema), async (c) => {
   const user = c.get("user");
   const body = c.req.valid("json");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
 
   if (!(await hasActiveLoanAssignees(sql, user.companyId, body.processorUserId, body.complianceOwnerUserId))) {
     return c.json({ error: "Choose active staff from this brokerage for loan assignments." }, 400);
@@ -320,7 +321,7 @@ loanRoutes.post("/", requireCapability("createLoan"), zValidator("json", createL
 // ─── GET /api/v1/loans/new/context — Wizard context ───
 loanRoutes.get("/new/context", requireCapability("viewLoans"), async (c) => {
   const user = c.get("user");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [company] = await sql`SELECT entity_type, license_states FROM companies WHERE id = ${user.companyId}`;
   const licensedStates: string[] = company?.license_states ?? [];
   const users = await sql`SELECT id, name, role FROM users WHERE company_id = ${user.companyId} AND is_active = true ORDER BY name`;
@@ -353,7 +354,7 @@ loanRoutes.get("/new/context", requireCapability("viewLoans"), async (c) => {
 loanRoutes.get("/:id", async (c) => {
   const user = c.get("user");
   const loanId = c.req.param("id");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
 
   const [loan] = await sql`
     SELECT l.*, u.name as originator_name
@@ -371,7 +372,7 @@ loanRoutes.get("/:id", async (c) => {
 loanRoutes.get("/:id/checklist", async (c) => {
   const user = c.get("user");
   const loanId = c.req.param("id");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
 
   const [loan] = await sql`
     SELECT * FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId}
@@ -386,6 +387,8 @@ loanRoutes.get("/:id/checklist", async (c) => {
 loanRoutes.get("/:id/score", async (c) => {
   const user = c.get("user");
   const loanId = c.req.param("id");
+  const sql = connectWithArrays(c.env);
+  if (!(await loanInCompany(sql, loanId, user.companyId))) return c.json({ error: "Loan not found" }, 404);
 
   // Check cache first
   const cached = await c.env.RULE_CACHE.get(`score:${loanId}`, "json");
@@ -407,7 +410,7 @@ loanRoutes.get("/:id/gate/:targetStage", requireCapability("advanceLoanStage"), 
     return c.json({ error: "Invalid target stage" }, 400);
   }
 
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [loan] = await sql`
     SELECT * FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId}
   `;
@@ -428,7 +431,7 @@ loanRoutes.post("/:id/advance", requireCapability("advanceLoanStage"), zValidato
   const user = c.get("user");
   const loanId = c.req.param("id");
   const { targetStage, override, reason } = c.req.valid("json");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
 
   const [loan] = await sql`
     SELECT * FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId}
@@ -515,7 +518,7 @@ loanRoutes.get("/:id/timeline", async (c) => {
   const limit = Math.min(parseInt(c.req.query("limit") || "50"), 100);
   const offset = parseInt(c.req.query("offset") || "0");
   const type = c.req.query("type") || null; // documents|tasks|stage|notes|audit|loan
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
 
   // Verify loan belongs to user's company
   const [loan] = await sql`SELECT id FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId}`;
@@ -579,7 +582,7 @@ function noteAudit(c: any, user: any, loanId: string, type: string, noteId: stri
 loanRoutes.get("/:id/notes", async (c) => {
   const user = c.get("user");
   const loanId = c.req.param("id");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   if (!(await loanInCompany(sql, loanId, user.companyId))) return c.json({ error: "Loan not found" }, 404);
   const notes = await sql`
     SELECT n.id, n.note_type, n.body, n.visibility, n.created_by, u.name AS created_by_name, n.created_at, n.updated_at
@@ -594,7 +597,7 @@ loanRoutes.post("/:id/notes", requireCapability("manageLoanNotes"), zValidator("
   const user = c.get("user");
   const loanId = c.req.param("id");
   const { body, noteType, visibility } = c.req.valid("json");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   if (!(await loanInCompany(sql, loanId, user.companyId))) return c.json({ error: "Loan not found" }, 404);
 
   const [note] = await sql`
@@ -612,7 +615,7 @@ loanRoutes.patch("/:id/notes/:noteId", requireCapability("manageLoanNotes"), zVa
   const loanId = c.req.param("id");
   const noteId = c.req.param("noteId");
   const { body, noteType, visibility } = c.req.valid("json");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [updated] = await sql`
     UPDATE loan_notes SET
       body = COALESCE(${body ?? null}, body),
@@ -632,7 +635,7 @@ loanRoutes.delete("/:id/notes/:noteId", requireCapability("manageLoanNotes"), as
   const user = c.get("user");
   const loanId = c.req.param("id");
   const noteId = c.req.param("noteId");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [deleted] = await sql`
     UPDATE loan_notes SET is_deleted = true, updated_at = NOW()
     WHERE id = ${noteId} AND loan_id = ${loanId} AND company_id = ${user.companyId} AND is_deleted = false
@@ -648,7 +651,7 @@ loanRoutes.patch("/:id", requireCapability("updateLoan"), zValidator("json", upd
   const user = c.get("user");
   const loanId = c.req.param("id");
   const body = c.req.valid("json");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
 
   const [existing] = await sql`SELECT * FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} AND is_deleted = false`;
   if (!existing) return c.json({ error: "Loan not found" }, 404);
@@ -752,7 +755,7 @@ loanRoutes.patch("/:id", requireCapability("updateLoan"), zValidator("json", upd
 loanRoutes.get("/:id/integrity", async (c) => {
   const user = c.get("user");
   const loanId = c.req.param("id");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [loan] = await sql`SELECT * FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} AND is_deleted = false`;
   if (!loan) return c.json({ error: "Loan not found" }, 404);
 
@@ -774,7 +777,7 @@ loanRoutes.get("/:id/integrity", async (c) => {
 loanRoutes.get("/:id/tasks", async (c) => {
   const user = c.get("user");
   const loanId = c.req.param("id");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [loan] = await sql`SELECT * FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} AND is_deleted = false`;
   if (!loan) return c.json({ error: "Loan not found" }, 404);
   await syncAutoTasks(sql, loan, c.env, user.userId);
@@ -797,7 +800,7 @@ loanRoutes.post("/:id/tasks", requireCapability("manageLoanTasks"), zValidator("
   const user = c.get("user");
   const loanId = c.req.param("id");
   const body = c.req.valid("json");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [loan] = await sql`SELECT id FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} AND is_deleted = false`;
   if (!loan) return c.json({ error: "Loan not found" }, 404);
   const [task] = await sql`
@@ -821,7 +824,7 @@ loanRoutes.patch("/:id/tasks/:taskId", requireCapability("manageLoanTasks"), zVa
   const loanId = c.req.param("id");
   const taskId = c.req.param("taskId");
   const body = c.req.valid("json");
-  const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  const sql = connectWithArrays(c.env);
   const [existing] = await sql`SELECT id, status FROM loan_tasks WHERE id = ${taskId} AND loan_id = ${loanId} AND company_id = ${user.companyId}`;
   if (!existing) return c.json({ error: "Task not found" }, 404);
 
