@@ -357,6 +357,7 @@ export async function calculateScore(
 // Called when a loan is created: generates pending checks for all checklist items
 export async function initializeComplianceChecks(
   loanId: string,
+  companyId: string,
   propertyState: string,
   loanType: string,
   loanPurpose: string,
@@ -365,24 +366,34 @@ export async function initializeComplianceChecks(
 ): Promise<number> {
   const checklist = await generateChecklist(loanId, propertyState, loanType, loanPurpose, loanProduct, env);
   const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  try {
+    return await sql.begin(async (transaction) => {
+      // postgres.js transactions are callable tags at runtime.
+      const tx = transaction as unknown as (parts: TemplateStringsArray, ...params: (string | number | null)[]) => Promise<Record<string, unknown>[]>;
+      // Serialize initialization for this loan, including concurrent redeliveries.
+      const [loan] = await tx`SELECT id FROM loans
+        WHERE id = ${loanId} AND company_id = ${companyId} FOR UPDATE`;
+      if (!loan) throw new Error("Checklist creation event has no matching loan");
 
-  // Batch insert compliance checks
-  if (checklist.length > 0) {
-    for (const item of checklist) {
-      await sql`
-        INSERT INTO compliance_checks (loan_id, state_rule_id, required_document_id, check_type, result)
-        VALUES (${loanId}, ${item.stateRuleId}, ${item.requiredDocumentId}, 'document_present', 'pending')
-      `;
-    }
+      for (const item of checklist) {
+        await tx`
+          INSERT INTO compliance_checks (loan_id, state_rule_id, required_document_id, check_type, result)
+          SELECT ${loanId}, ${item.stateRuleId}, ${item.requiredDocumentId}, 'document_present', 'pending'
+          WHERE NOT EXISTS (
+            SELECT 1 FROM compliance_checks
+            WHERE loan_id = ${loanId} AND required_document_id = ${item.requiredDocumentId}
+              AND check_type = 'document_present'
+          )
+        `;
+      }
+
+      await tx`UPDATE loans SET docs_required = ${checklist.length}, updated_at = NOW()
+        WHERE id = ${loanId} AND docs_required IS DISTINCT FROM ${checklist.length}`;
+      return checklist.length;
+    });
+  } finally {
+    await sql.end();
   }
-
-  // Update loan with total required docs
-  await sql`
-    UPDATE loans SET docs_required = ${checklist.length}, updated_at = NOW()
-    WHERE id = ${loanId}
-  `;
-
-  return checklist.length;
 }
 
 // ─── Queue Consumer: Process Compliance Events ───
@@ -390,7 +401,7 @@ export async function processComplianceEvent(event: ComplianceEvent, env: Env): 
   switch (event.type) {
     case "loan.created": {
       const { propertyState, loanType, loanPurpose, loanProduct } = event.payload as any;
-      await initializeComplianceChecks(event.loanId, propertyState, loanType, loanPurpose, loanProduct, env);
+      await initializeComplianceChecks(event.loanId, event.companyId, propertyState, loanType, loanPurpose, loanProduct, env);
       break;
     }
     case "document.uploaded":
