@@ -5,8 +5,12 @@ name: Private staging
 # environment, never the production ones, and does nothing until all are saved.
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/hopeful-pascal-cl7arq]
+    inputs:
+      confirm_no_card_staging:
+        description: "I verified the dedicated Workers Free account and no-card Access"
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -16,11 +20,18 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_no_card_staging
     name: Deploy private staging
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: mortgageguard-staging
     env:
+      STAGING_NO_CARD_ACCESS_VERIFIED: ${{ vars.STAGING_NO_CARD_ACCESS_VERIFIED }}
+      STAGING_VERIFIED_FREE_ACCOUNT_ID: ${{ vars.STAGING_VERIFIED_FREE_ACCOUNT_ID }}
+      STAGING_VERIFIED_NEON_HOST: ${{ vars.STAGING_VERIFIED_NEON_HOST }}
+      STAGING_VERIFIED_STORAGE_ORIGIN: ${{ vars.STAGING_VERIFIED_STORAGE_ORIGIN }}
+      STAGING_VERIFIED_HYPERDRIVE_ID: ${{ vars.STAGING_VERIFIED_HYPERDRIVE_ID }}
+      STAGING_VERIFIED_ACCESS_DOMAIN: ${{ vars.STAGING_VERIFIED_ACCESS_DOMAIN }}
       STAGING_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.STAGING_CLOUDFLARE_ACCOUNT_ID }}
       STAGING_CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
       STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}

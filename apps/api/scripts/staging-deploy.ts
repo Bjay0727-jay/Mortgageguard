@@ -1,9 +1,8 @@
 /**
  * Private staging deploy: fictional data only. Run by .github/workflows/staging.yml.
  *
- * Shares a Cloudflare account with live apps, so it only creates or changes
- * resources with the staging names below. Fails closed: it refuses a database it
- * didn't initialize or that another app uses. The web address stays off until
+ * Runs only in a dedicated verified Free account with no live apps. It refuses
+ * unverified provider destinations before any write. The web address stays off until
  * the sign-in policy is attached, and is switched off again if a signed-out
  * request gets in.
  */
@@ -15,10 +14,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
 import { hashPassword } from "../src/lib/passwords";
+import { assertStagingTarget } from "../src/lib/staging-target";
 
 const API = "mortgageguard-api-staging";
 const WEB = "mortgageguard-web-staging";
-const DATABASE = "mortgageguard-staging-db";
+const DATABASE = "mortgageguard-staging-neon";
 const QUEUES = ["compliance", "audit"].flatMap((name) => [`mortgageguard-staging-${name}`, `mortgageguard-staging-${name}-dlq`]);
 const NAMESPACES = { RULE_CACHE: "mortgageguard-staging-rule-cache", SESSIONS: "mortgageguard-staging-sessions" };
 const MARKER = "mortgageguard-staging";
@@ -77,6 +77,14 @@ async function list<T>(route: string): Promise<T[]> {
 }
 
 function checkInputs() {
+  if (need("STAGING_NO_CARD_ACCESS_VERIFIED") !== "yes") {
+    throw new Error("No-card Access and Workers Free must be verified before deployment");
+  }
+  assertStagingTarget({ account, database: databaseUrl, storage: new URL(storage.STORAGE_ENDPOINT) }, {
+    account: need("STAGING_VERIFIED_FREE_ACCOUNT_ID"),
+    databaseHost: need("STAGING_VERIFIED_NEON_HOST"),
+    storageOrigin: need("STAGING_VERIFIED_STORAGE_ORIGIN"),
+  });
   if (!["postgres:", "postgresql:"].includes(databaseUrl.protocol) || !databaseUrl.hostname.endsWith(".neon.tech")) {
     throw new Error("STAGING_DATABASE_URL must be a Neon Postgres connection string");
   }
@@ -114,7 +122,7 @@ async function prepareDatabase() {
   }
 }
 
-type Hyperdrive = { id: string; name: string; origin?: { host?: string } };
+type Hyperdrive = { id: string; name: string; origin?: { host?: string; database?: string }; caching?: { disabled?: boolean } };
 
 // The database must belong to staging alone, never to a live app.
 async function refuseSharedDatabase() {
@@ -124,20 +132,15 @@ async function refuseSharedDatabase() {
   if (shared) throw new Error("Another app in this account uses this database. Staging needs its own.");
 }
 
-async function ensureHyperdrive(): Promise<string> {
-  const config = {
-    name: DATABASE,
-    origin: {
-      scheme: "postgres", host: databaseUrl.hostname, port: Number(databaseUrl.port || 5432),
-      database: decodeURIComponent(databaseUrl.pathname.slice(1)),
-      user: decodeURIComponent(databaseUrl.username), password: decodeURIComponent(databaseUrl.password),
-    },
-    // Reads must see the write that came before them.
-    caching: { disabled: true },
-    origin_connection_limit: 10,
-  };
-  const existing = (await list<Hyperdrive>("/hyperdrive/configs")).find((item) => item.name === DATABASE);
-  return (existing ? await cf("PUT", `/hyperdrive/configs/${existing.id}`, config) : await cf("POST", "/hyperdrive/configs", config)).id;
+async function verifiedHyperdrive(): Promise<string> {
+  const id = need("STAGING_VERIFIED_HYPERDRIVE_ID");
+  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid staging Hyperdrive identifier");
+  const bound = await cf<Hyperdrive>("GET", `/hyperdrive/configs/${id}`);
+  if (bound.id !== id || bound.name !== DATABASE || bound.origin?.host !== databaseUrl.hostname ||
+      bound.origin?.database !== decodeURIComponent(databaseUrl.pathname.slice(1)) || bound.caching?.disabled !== true) {
+    throw new Error("Hyperdrive does not match the verified staging database with caching disabled");
+  }
+  return id;
 }
 
 async function ensureNamespaces(): Promise<Record<string, string>> {
@@ -261,17 +264,19 @@ async function main() {
   step("Checking the Cloudflare account");
   const subdomain = (await cf<{ subdomain?: string }>("GET", "/workers/subdomain").catch(() => null))?.subdomain;
   if (!subdomain) throw new Error("Open Workers & Pages once in the Cloudflare dashboard to create its workers.dev subdomain");
-  if (!(await cf("GET", "/access/organizations").catch(() => null))) {
-    throw new Error("Open Zero Trust once in the Cloudflare dashboard and choose the Free plan (or check the token's Access permissions)");
+  const access = await cf<{ auth_domain?: string }>("GET", "/access/organizations").catch(() => null);
+  const expectedAccess = need("STAGING_VERIFIED_ACCESS_DOMAIN");
+  if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(expectedAccess) || access?.auth_domain !== expectedAccess) {
+    throw new Error("The verified no-card Access organization was not found. No deployment was attempted.");
   }
   hide(subdomain);
   const origin = `https://${WEB}.${subdomain}.workers.dev`;
 
   await refuseSharedDatabase();
+  const hyperdrive = await verifiedHyperdrive();
   step("Preparing the database and two fictional brokerages");
   await prepareDatabase();
-  step("Creating the database connection, key-value stores and queues");
-  const hyperdrive = await ensureHyperdrive();
+  step("Checking the staging key-value stores and queues");
   const namespaces = await ensureNamespaces();
   await ensureQueues();
   step("Deploying the private API");
