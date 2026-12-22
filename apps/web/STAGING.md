@@ -11,8 +11,12 @@ NEXT_PUBLIC_MG_SAME_ORIGIN=1 NEXT_PUBLIC_API_URL= pnpm exec opennextjs-cloudflar
 pnpm exec wrangler deploy --dry-run --config wrangler.staging.toml
 ```
 
-Staging runs in the existing paid Cloudflare account; usage above the plan's
-included amounts is billed.
+The only intended hosted target is a dedicated Workers Free account with no
+billing or overage authorization. Do not use the paid account or deploy to the
+legacy site. If private Access needs a card or overage authorization, stop before
+enabling a route or supplying the workflow credentials. Use the disposable
+PostgreSQL acceptance run instead; it does not prove hosted behavior.
+
 Provision staging-only Neon, Hyperdrive, KV, queues and DLQs; use no metered
 R2. Bind the private API only to the staging Web Worker. Create the Access
 allowlist before attaching the intended Web hostname, and set
@@ -24,37 +28,35 @@ commit, the bound staging database, and two synthetic brokerage accounts.
 Storage adapter, application/database setup, and hosted acceptance are
 separate steps. Build and dry run do not prove access or isolation.
 
-## Automated deploy
+## Manual deployment gate
 
-`.github/workflows/staging.yml` runs `apps/api/scripts/staging-deploy.ts`. It provisions and deploys staging, adds two fictional brokerages, and checks that signed-out visitors are sent to sign-in. It does nothing until every secret below is saved in the `mortgageguard-staging` GitHub environment.
+`.github/workflows/staging.yml` has no push trigger. Keep it unarmed until a
+supported no-card private Access path is verified. A successful GitHub build or
+manual checkbox is not proof that the account is Free.
 
-Staging shares the existing paid Cloudflare account with live apps. The deploy only creates or changes resources with staging names. It stops if another app uses the same database, or if another Access application covers the staging address.
+Before enabling a deploy:
 
-One-time setup:
+1. Verify the dedicated Cloudflare account shows **Workers Free** and verify the
+   intended Zero Trust organization permits private Access without a card or
+   overage authorization. If not, do not run the deploy.
+2. In Neon, independently match the exact Free project, branch, direct database
+   host and branch storage origin. Confirm the dedicated staging Hyperdrive
+   configuration points at that database and has query caching disabled.
+3. In GitHub, use the restricted `mortgageguard-staging` environment and set
+   `STAGING_VERIFIED_FREE_ACCOUNT_ID`, `STAGING_VERIFIED_NEON_HOST`,
+   `STAGING_VERIFIED_STORAGE_ORIGIN`, `STAGING_VERIFIED_HYPERDRIVE_ID`, and
+   `STAGING_VERIFIED_ACCESS_DOMAIN` from that independent review. Set
+   `STAGING_NO_CARD_ACCESS_VERIFIED=yes` only after both Free and Access checks
+   pass. Do not commit credentials or destination identifiers to the repo.
+4. Supply only staging-scoped secrets using the environment. Restrict the
+   deployment token to the dedicated staging account and the exact Workers,
+   and grant the minimum needed permissions. Do not reuse the legacy token.
 
-1. In Cloudflare, create two placeholder Workers named exactly `mortgageguard-api-staging` and `mortgageguard-web-staging`. A token can only be limited to Workers that already exist.
-2. Open **Zero Trust**. If it isn't set up, choose the Free plan.
-3. In **Manage Account > Account API Tokens**, create a token with an expiry date and only these permissions:
-   - Workers **Editor**, scope **Specified Workers**: the two placeholders
-   - Workers **Metadata Read-Only** for all Workers
-   - Workers KV Storage, Queues and Hyperdrive: Edit
-   - Access: Apps and Policies: Edit
-   - Access: Organizations, Identity Providers, and Groups: Edit
-4. In GitHub, open **Settings > Environments > mortgageguard-staging**, limit deployment branches to `claude/hopeful-pascal-cl7arq`, and add the secrets below.
+The script rejects account, database, branch storage, Access, or Hyperdrive
+mismatches before writes. It reuses the existing cache-off connection rather
+than creating or overwriting one. Keep the API private and prove signed-out
+denial on the web hostname before calling staging available. Do not add
+public or preview ingress just to make a probe work.
 
-The token can't change live Workers. Its other permissions cover the whole account, including live key-value stores, queues, database connections and sign-in rules, so keep it only in this GitHub environment and delete it when the pilot ends.
-
-| Secret | Value |
-| --- | --- |
-| `STAGING_CLOUDFLARE_ACCOUNT_ID` | The Cloudflare account ID |
-| `STAGING_CLOUDFLARE_API_TOKEN` | The token from step 3 |
-| `STAGING_DATABASE_URL` | Neon's direct connection string, without `-pooler` |
-| `STAGING_STORAGE_ENDPOINT` | Neon's `AWS_ENDPOINT_URL_S3` |
-| `STAGING_STORAGE_REGION` | Neon's `AWS_REGION` |
-| `STAGING_STORAGE_ACCESS_KEY_ID` | Neon's `AWS_ACCESS_KEY_ID` (storage read and write) |
-| `STAGING_STORAGE_SECRET_ACCESS_KEY` | Neon's `AWS_SECRET_ACCESS_KEY` |
-| `STAGING_ACCESS_EMAILS` | Testers' email addresses, separated by commas |
-| `STAGING_CEDAR_PASSWORD` | Password for `cedar-owner@example.invalid`, at least 16 characters |
-| `STAGING_ELM_PASSWORD` | A different password for `elm-owner@example.invalid` |
-
-Files go to the private Neon buckets `mortgageguard-staging-documents` and `mortgageguard-staging-audit`; staging has no R2 bindings. The site address is masked in the public workflow log. Find it in the Cloudflare dashboard under the web Worker's `workers.dev` address.
+Credential names are defined in the manual workflow. File uploads and
+audit exports use the two dedicated private Neon buckets, never R2.
