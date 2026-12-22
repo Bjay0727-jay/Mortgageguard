@@ -1,0 +1,26 @@
+name = "mortgageguard-web-staging"
+main = "staging-worker.mjs"
+compatibility_date = "2026-03-19"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+workers_dev = false
+preview_urls = false
+
+# No ingress is installed by this file. Add only the approved Access-protected
+# staging host after the denial test; set MG_STAGING_ORIGIN to that exact origin.
+[assets]
+directory = ".open-next/assets"
+binding = "ASSETS"
+html_handling = "none"
+not_found_handling = "none"
+run_worker_first = ["/api/v1", "/api/v1/*"]
+
+[[services]]
+binding = "WORKER_SELF_REFERENCE"
+service = "mortgageguard-web-staging"
+
+[[services]]
+binding = "MG_STAGING_API"
+service = "mortgageguard-api-staging"
+
+[observability]
+enabled = true
