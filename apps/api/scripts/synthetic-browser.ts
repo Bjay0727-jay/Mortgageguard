@@ -121,22 +121,55 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
     await page.getByRole("heading", { name: "Evidence Packets", exact: true }).waitFor();
     const packetPath = api + "/api/v1/evidence-packets/loan/" + fixture.loanId;
     await page.getByRole("checkbox", { name: "Include document inventory" }).uncheck();
+    // A temporary history failure must not break downloads of the fresh receipt.
+    const historyTable = page.getByRole("table", { name: "Evidence packet history" });
+    await historyTable.getByRole("row").filter({ hasText: "Loan Evidence Packet — SYNTHETIC-002" }).nth(1).waitFor();
+    const history = api + "/api/v1/evidence-packets";
+    await page.route(history, (route) => route.fulfill({
+      status: route.request().method() === "OPTIONS" ? 204 : 503, headers: {
+        "access-control-allow-origin": web,
+        "access-control-allow-headers": "authorization",
+        "access-control-allow-methods": "GET, OPTIONS",
+        "content-type": "application/json",
+      },
+      body: route.request().method() === "OPTIONS" ? undefined : '{"error":"Synthetic packet history is unavailable"}',
+    }));
     const generated = page.waitForResponse((r) => r.url() === packetPath && r.request().method() === "POST");
     await page.getByRole("button", { name: "Generate packet", exact: true }).click();
     const generatedResponse = await generated;
     assert.equal(generatedResponse.status(), 201);
     assert.equal(generatedResponse.request().postDataJSON().includeDocuments, false);
-    const { record } = await generatedResponse.json() as { record: { id: string } };
+    const { record, packet } = await generatedResponse.json() as { record: { id: string }; packet: { summary: { status: string; blockerCount: number; warningCount: number } } };
     assert.match(record.id, /^[a-f0-9-]{36}$/i);
     // The API fixture already generated other packets with the same visible title.
-    const actions = page.getByRole("table", { name: "Evidence packet history" })
-      .locator(`[data-packet-id="${record.id}"]`);
+    assert.equal(packet.summary.status, "critical");
+    assert.ok(packet.summary.blockerCount > 0);
+    const actions = page.getByRole("region", { name: "Last confirmed packet" });
+    await actions.getByText(`Packet ${record.id.slice(0, 8)}`, { exact: true }).waitFor();
+    await actions.getByText("critical", { exact: true }).waitFor();
+    const blockerText = `${packet.summary.blockerCount} ${packet.summary.blockerCount === 1 ? "blocker" : "blockers"}`;
+    await actions.getByText(blockerText, { exact: false }).waitFor();
+    await page.getByRole("alert").filter({ hasText: "Synthetic packet history is unavailable" }).waitFor();
+    await page.route(packetPath, (route) => route.fulfill({
+      status: route.request().method() === "OPTIONS" ? 204 : 503,
+      headers: {
+        "access-control-allow-origin": web,
+        "access-control-allow-headers": "authorization,content-type",
+        "access-control-allow-methods": "POST, OPTIONS",
+        "content-type": "application/json",
+      },
+      body: route.request().method() === "OPTIONS" ? undefined : '{"error":"Synthetic next generation failure"}',
+    }));
+    await page.getByRole("button", { name: "Generate packet", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Could not confirm a new packet. Any last confirmed packet is unchanged." }).waitFor();
+    await actions.getByText(`Packet ${record.id.slice(0, 8)}`, { exact: true }).waitFor();
+    await actions.getByText(blockerText, { exact: false }).waitFor();
     for (const format of ["json", "html"] as const) {
       const [response, file] = await Promise.all([
         page.waitForResponse((r) => r.url() === `${api}/api/v1/evidence-packets/${record.id}/download?format=${format}`
           && r.request().method() === "GET"),
         page.waitForEvent("download"),
-        actions.getByRole("button", { name: format.toUpperCase(), exact: true }).click(),
+        actions.getByRole("button", { name: "Download " + format.toUpperCase(), exact: true }).click(),
       ]);
       assert.equal(response.status(), 200);
       assert.equal(file.suggestedFilename(), `evidence-packet-${record.id}.${format}`);
@@ -154,7 +187,7 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
         assert.match(bytes, /<h3>Uploaded documents[^<]*<span class="badge">not_applicable<\/span><\/h3>\s*<p class="muted">No items\.<\/p>/);
       }
     }
-    console.log("PASS: JSON and HTML came from the exact generated packet and both honored the hidden inventory.");
+    console.log("PASS: JSON and HTML came from the exact generated packet and both honored the hidden inventory while packet history was unavailable.");
 
 
     const other = await signIn(fixture.accounts[1]);

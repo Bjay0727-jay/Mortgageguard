@@ -403,6 +403,10 @@ async function main() {
       assert.equal(moves[0].performed_by, staffOf(companyIds[0]));
 
       if (process.env.MG_SYNTHETIC_BROWSER === "1") {
+        // Metadata-only expiry on this fictional loan proves hiding inventory cannot hide blockers.
+        const [expired] = await sql`UPDATE loan_documents SET status='expired' WHERE id=${documentId}
+          AND loan_id=${assigned.id} RETURNING id`;
+        assert.equal(expired?.id, documentId);
         const { runSyntheticBrowser } = await import("./synthetic-browser");
         await runSyntheticBrowser({
           accounts,
