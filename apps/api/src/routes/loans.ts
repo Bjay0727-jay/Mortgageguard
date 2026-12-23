@@ -170,10 +170,10 @@ async function syncAutoTasks(sql: any, loan: any, env: Env, actorUserId: string 
       ON CONFLICT (loan_id, auto_key) WHERE auto_key IS NOT NULL DO NOTHING`;
   }
   // Auto-complete previously-generated tasks that no longer apply.
-  const openAuto = await sql`SELECT id, auto_key FROM loan_tasks WHERE loan_id = ${loan.id} AND auto_key IS NOT NULL AND status NOT IN ('complete','canceled')`;
+  const openAuto = await sql`SELECT id, auto_key FROM loan_tasks WHERE loan_id = ${loan.id} AND company_id = ${loan.company_id} AND auto_key IS NOT NULL AND status NOT IN ('complete','canceled')`;
   for (const t of openAuto) {
     if (!desiredKeys.has(t.auto_key)) {
-      await sql`UPDATE loan_tasks SET status = 'complete', completed_at = NOW(), updated_at = NOW() WHERE id = ${t.id}`;
+      await sql`UPDATE loan_tasks SET status = 'complete', completed_at = NOW(), updated_at = NOW() WHERE id = ${t.id} AND loan_id = ${loan.id} AND company_id = ${loan.company_id}`;
     }
   }
   return checklist;
@@ -824,8 +824,8 @@ loanRoutes.get("/:id/tasks", async (c) => {
   await syncAutoTasks(sql, loan, c.env, user.userId);
   const tasks = await sql`
     SELECT t.*, a.name as assigned_to_name FROM loan_tasks t
-    LEFT JOIN users a ON a.id = t.assigned_to
-    WHERE t.loan_id = ${loanId} ORDER BY (t.status = 'complete'), t.created_at DESC`;
+    LEFT JOIN users a ON a.id = t.assigned_to AND a.company_id = t.company_id
+    WHERE t.loan_id = ${loanId} AND t.company_id = ${user.companyId} ORDER BY (t.status = 'complete'), t.created_at DESC`;
   return c.json({ tasks });
 });
 
@@ -844,6 +844,9 @@ loanRoutes.post("/:id/tasks", requireCapability("manageLoanTasks"), zValidator("
   const sql = connectWithArrays(c.env);
   const [loan] = await sql`SELECT id FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} AND is_deleted = false`;
   if (!loan) return c.json({ error: "Loan not found" }, 404);
+  if (!(await hasActiveLoanAssignees(sql, user.companyId, body.assignedTo))) {
+    return c.json({ error: "Choose active staff from this brokerage for task assignments." }, 400);
+  }
   const [task] = await sql`
     INSERT INTO loan_tasks (company_id, loan_id, title, description, task_type, priority, assigned_to, due_at, created_by)
     VALUES (${user.companyId}, ${loanId}, ${body.title}, ${body.description || null}, ${body.taskType}, ${body.priority}, ${body.assignedTo || null}, ${body.dueAt || null}, ${user.userId})
@@ -868,6 +871,9 @@ loanRoutes.patch("/:id/tasks/:taskId", requireCapability("manageLoanTasks"), zVa
   const sql = connectWithArrays(c.env);
   const [existing] = await sql`SELECT id, status FROM loan_tasks WHERE id = ${taskId} AND loan_id = ${loanId} AND company_id = ${user.companyId}`;
   if (!existing) return c.json({ error: "Task not found" }, 404);
+  if (!(await hasActiveLoanAssignees(sql, user.companyId, body.assignedTo ?? undefined))) {
+    return c.json({ error: "Choose active staff from this brokerage for task assignments." }, 400);
+  }
 
   const completing = body.status === "complete" && existing.status !== "complete";
   const [task] = await sql`
@@ -881,7 +887,8 @@ loanRoutes.patch("/:id/tasks/:taskId", requireCapability("manageLoanTasks"), zVa
       completed_at = ${completing ? sql`NOW()` : sql`completed_at`},
       completed_by = ${completing ? user.userId : sql`completed_by`},
       updated_at = NOW()
-    WHERE id = ${taskId} RETURNING *`;
+    WHERE id = ${taskId} AND loan_id = ${loanId} AND company_id = ${user.companyId} RETURNING *`;
+  if (!task) return c.json({ error: "Task not found" }, 404);
   await c.env.AUDIT_QUEUE.send({ type: completing ? "loan.task_completed" : "loan.task_updated", entityType: "loan", entityId: loanId, companyId: user.companyId, userId: user.userId, action: completing ? "complete_task" : "update_task", details: { taskId, fields: Object.keys(body) }, ipAddress: c.req.header("cf-connecting-ip") || "unknown", timestamp: new Date().toISOString() });
   return c.json({ task });
 });
