@@ -121,6 +121,19 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
     await page.getByRole("heading", { name: "Evidence Packets", exact: true }).waitFor();
     const packetPath = api + "/api/v1/evidence-packets/loan/" + fixture.loanId;
     await page.getByRole("checkbox", { name: "Include document inventory" }).uncheck();
+    // A temporary history failure must not break downloads of the fresh receipt.
+    const historyTable = page.getByRole("table", { name: "Evidence packet history" });
+    await historyTable.getByRole("row").filter({ hasText: "Loan Evidence Packet — SYNTHETIC-002" }).nth(1).waitFor();
+    const history = api + "/api/v1/evidence-packets";
+    await page.route(history, (route) => route.fulfill({
+      status: route.request().method() === "OPTIONS" ? 204 : 503, headers: {
+        "access-control-allow-origin": web,
+        "access-control-allow-headers": "authorization",
+        "access-control-allow-methods": "GET, OPTIONS",
+        "content-type": "application/json",
+      },
+      body: route.request().method() === "OPTIONS" ? undefined : '{"error":"Synthetic packet history is unavailable"}',
+    }));
     const generated = page.waitForResponse((r) => r.url() === packetPath && r.request().method() === "POST");
     await page.getByRole("button", { name: "Generate packet", exact: true }).click();
     const generatedResponse = await generated;
@@ -129,14 +142,15 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
     const { record } = await generatedResponse.json() as { record: { id: string } };
     assert.match(record.id, /^[a-f0-9-]{36}$/i);
     // The API fixture already generated other packets with the same visible title.
-    const actions = page.getByRole("table", { name: "Evidence packet history" })
-      .locator(`[data-packet-id="${record.id}"]`);
+    const actions = page.getByRole("region", { name: "Last packet generated" });
+    await actions.getByText(`Packet ${record.id.slice(0, 8)}`, { exact: true }).waitFor();
+    await page.getByRole("alert").filter({ hasText: "Synthetic packet history is unavailable" }).waitFor();
     for (const format of ["json", "html"] as const) {
       const [response, file] = await Promise.all([
         page.waitForResponse((r) => r.url() === `${api}/api/v1/evidence-packets/${record.id}/download?format=${format}`
           && r.request().method() === "GET"),
         page.waitForEvent("download"),
-        actions.getByRole("button", { name: format.toUpperCase(), exact: true }).click(),
+        actions.getByRole("button", { name: "Download " + format.toUpperCase(), exact: true }).click(),
       ]);
       assert.equal(response.status(), 200);
       assert.equal(file.suggestedFilename(), `evidence-packet-${record.id}.${format}`);
@@ -154,7 +168,7 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
         assert.match(bytes, /<h3>Uploaded documents[^<]*<span class="badge">not_applicable<\/span><\/h3>\s*<p class="muted">No items\.<\/p>/);
       }
     }
-    console.log("PASS: JSON and HTML came from the exact generated packet and both honored the hidden inventory.");
+    console.log("PASS: JSON and HTML came from the exact generated packet and both honored the hidden inventory while packet history was unavailable.");
 
 
     const other = await signIn(fixture.accounts[1]);

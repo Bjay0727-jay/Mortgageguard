@@ -43,6 +43,8 @@ interface PacketRow {
   hash?: string | null;
 }
 
+type GeneratedPacket = Pick<PacketRow, "id" | "title" | "status">;
+
 interface LoanOption {
   id: string;
   loan_number: string;
@@ -62,6 +64,7 @@ export default function EvidencePacketsPage() {
   const initialType = (["loan", "programs", "reporting", "examination"] as const).find((t) => t === searchParams.get("type")) ?? "loan";
   const initialLoanId = searchParams.get("loanId") ?? undefined;
   const [packets, setPackets] = useState<PacketRow[]>([]);
+  const [latestPacket, setLatestPacket] = useState<GeneratedPacket | null>(null);
   const [loans, setLoans] = useState<LoanOption[]>([]);
   const [loanListState, setLoanListState] = useState<ListState>("loading");
   const [linkedLoan, setLinkedLoan] = useState<LinkedLoanState | null>(null);
@@ -136,6 +139,7 @@ export default function EvidencePacketsPage() {
   async function deletePacket(id: string) {
     try {
       await api.delete(`/api/v1/evidence-packets/${id}`);
+      setLatestPacket((current) => current?.id === id ? null : current);
       load();
       toast({ variant: "success", title: "Packet deleted", description: "The evidence packet was removed from history." });
     } catch (e: any) {
@@ -144,7 +148,7 @@ export default function EvidencePacketsPage() {
   }
 
   const columns: Column<PacketRow>[] = [
-    { key: "title", header: "Packet", render: (p) => <span className="font-medium text-[var(--gray-900)]">{p.title}</span> },
+    { key: "title", header: "Packet", render: (p) => <span className="font-medium text-[var(--gray-900)]">{p.title}<span className="block font-normal text-xs text-[var(--gray-600)]">Packet {p.id.slice(0, 8)}</span></span> },
     { key: "packet_type", header: "Type", render: (p) => <span className="capitalize text-[var(--gray-600)]">{p.packet_type}</span> },
     { key: "generated_at", header: "Generated", render: (p) => String(p.generated_at).slice(0, 16).replace("T", " ") },
     { key: "status", header: "Status", render: (p) => <Badge variant={packetStatusVariant(p.status)}>{p.status}</Badge> },
@@ -184,10 +188,26 @@ export default function EvidencePacketsPage() {
           initialType={initialType}
           initialLoanId={initialLoanId}
           onRetryLoans={retryLoans}
-          onGenerated={load}
+          onGenerated={(record) => { setLatestPacket(record); load(); }}
           onError={setError}
           toast={toast}
         />
+      )}
+
+      {latestPacket && packetFormats(latestPacket.status).length > 0 && can("downloadEvidencePackets") && (
+        <section aria-labelledby="latest-evidence-packet">
+          <Card className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
+              <h2 id="latest-evidence-packet" className="font-semibold text-[var(--royal)]">Last packet generated</h2>
+              <p className="break-words text-sm text-[var(--gray-900)]">{latestPacket.title}</p>
+              <p className="text-xs text-[var(--gray-600)]">Packet {latestPacket.id.slice(0, 8)}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" size="sm" onClick={() => downloadPacket(latestPacket.id, "json")}>Download JSON</Button>
+              <Button variant="secondary" size="sm" onClick={() => downloadPacket(latestPacket.id, "html")}>Download HTML</Button>
+            </div>
+          </Card>
+        </section>
       )}
 
       <Card flush className="overflow-hidden">
@@ -212,7 +232,7 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
   initialType: PacketType;
   initialLoanId?: string;
   onRetryLoans: () => void;
-  onGenerated: () => void;
+  onGenerated: (record: GeneratedPacket | null) => void;
   onError: (m: string) => void;
   toast: (o: any) => number;
 }) {
@@ -234,8 +254,8 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
     onError("");
     try {
       const { path, body } = buildGenerateRequest(type, form);
-      const res = await api.post<{ packet: { title: string; summary: { status: string; blockerCount: number; warningCount: number } } }>(path, body);
-      onGenerated();
+      const res = await api.post<{ record?: GeneratedPacket; packet: { title: string; summary: { status: string; blockerCount: number; warningCount: number } } }>(path, body);
+      onGenerated(res.record?.id ? res.record : null);
       toast({ variant: res.packet.summary.blockerCount > 0 ? "error" : "success", title: "Packet generated", description: `${res.packet.title} — ${res.packet.summary.status} (${res.packet.summary.blockerCount} blockers, ${res.packet.summary.warningCount} warnings).` });
     } catch (e: any) {
       onError(e.message || "Generation failed");
