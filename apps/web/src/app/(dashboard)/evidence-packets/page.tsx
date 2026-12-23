@@ -43,7 +43,9 @@ interface PacketRow {
   hash?: string | null;
 }
 
-type GeneratedPacket = Pick<PacketRow, "id" | "title" | "status">;
+interface PacketSummary { status: string; blockerCount: number; warningCount: number; }
+type GeneratedRecord = Pick<PacketRow, "id" | "title" | "status">;
+type GeneratedPacket = GeneratedRecord & { summary: PacketSummary };
 
 interface LoanOption {
   id: string;
@@ -198,9 +200,15 @@ export default function EvidencePacketsPage() {
         <section aria-labelledby="latest-evidence-packet">
           <Card className="flex flex-wrap items-center justify-between gap-4">
             <div className="min-w-0">
-              <h2 id="latest-evidence-packet" className="font-semibold text-[var(--royal)]">Last packet generated</h2>
+              <h2 id="latest-evidence-packet" className="font-semibold text-[var(--royal)]">Last confirmed packet</h2>
               <p className="break-words text-sm text-[var(--gray-900)]">{latestPacket.title}</p>
               <p className="text-xs text-[var(--gray-600)]">Packet {latestPacket.id.slice(0, 8)}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Badge variant={summaryStatusVariant(latestPacket.summary.status)}>{latestPacket.summary.status}</Badge>
+                <p className="text-xs text-[var(--gray-700)]">
+                  Working summary · {latestPacket.summary.blockerCount} {latestPacket.summary.blockerCount === 1 ? "blocker" : "blockers"} · {latestPacket.summary.warningCount} {latestPacket.summary.warningCount === 1 ? "warning" : "warnings"}
+                </p>
+              </div>
             </div>
             <div className="flex flex-wrap gap-2">
               <Button variant="secondary" size="sm" onClick={() => downloadPacket(latestPacket.id, "json")}>Download JSON</Button>
@@ -254,11 +262,11 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
     onError("");
     try {
       const { path, body } = buildGenerateRequest(type, form);
-      const res = await api.post<{ record?: GeneratedPacket; packet: { title: string; summary: { status: string; blockerCount: number; warningCount: number } } }>(path, body);
-      onGenerated(res.record?.id ? res.record : null);
+      const res = await api.post<{ record?: GeneratedRecord; packet: { title: string; summary: PacketSummary } }>(path, body);
+      onGenerated(res.record?.id ? { ...res.record, summary: res.packet.summary } : null);
       toast({ variant: res.packet.summary.blockerCount > 0 ? "error" : "success", title: "Packet generated", description: `${res.packet.title} — ${res.packet.summary.status} (${res.packet.summary.blockerCount} blockers, ${res.packet.summary.warningCount} warnings).` });
     } catch (e: any) {
-      onError(e.message || "Generation failed");
+      onError(`Could not confirm a new packet. Any last confirmed packet is unchanged. ${e.message || ""}`.trim());
     } finally {
       setGenerating(false);
     }

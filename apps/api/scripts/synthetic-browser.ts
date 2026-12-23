@@ -139,12 +139,31 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
     const generatedResponse = await generated;
     assert.equal(generatedResponse.status(), 201);
     assert.equal(generatedResponse.request().postDataJSON().includeDocuments, false);
-    const { record } = await generatedResponse.json() as { record: { id: string } };
+    const { record, packet } = await generatedResponse.json() as { record: { id: string }; packet: { summary: { status: string; blockerCount: number; warningCount: number } } };
     assert.match(record.id, /^[a-f0-9-]{36}$/i);
     // The API fixture already generated other packets with the same visible title.
-    const actions = page.getByRole("region", { name: "Last packet generated" });
+    assert.equal(packet.summary.status, "critical");
+    assert.ok(packet.summary.blockerCount > 0);
+    const actions = page.getByRole("region", { name: "Last confirmed packet" });
     await actions.getByText(`Packet ${record.id.slice(0, 8)}`, { exact: true }).waitFor();
+    await actions.getByText("critical", { exact: true }).waitFor();
+    const blockerText = `${packet.summary.blockerCount} ${packet.summary.blockerCount === 1 ? "blocker" : "blockers"}`;
+    await actions.getByText(blockerText, { exact: false }).waitFor();
     await page.getByRole("alert").filter({ hasText: "Synthetic packet history is unavailable" }).waitFor();
+    await page.route(packetPath, (route) => route.fulfill({
+      status: route.request().method() === "OPTIONS" ? 204 : 503,
+      headers: {
+        "access-control-allow-origin": web,
+        "access-control-allow-headers": "authorization,content-type",
+        "access-control-allow-methods": "POST, OPTIONS",
+        "content-type": "application/json",
+      },
+      body: route.request().method() === "OPTIONS" ? undefined : '{"error":"Synthetic next generation failure"}',
+    }));
+    await page.getByRole("button", { name: "Generate packet", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Could not confirm a new packet. Any last confirmed packet is unchanged." }).waitFor();
+    await actions.getByText(`Packet ${record.id.slice(0, 8)}`, { exact: true }).waitFor();
+    await actions.getByText(blockerText, { exact: false }).waitFor();
     for (const format of ["json", "html"] as const) {
       const [response, file] = await Promise.all([
         page.waitForResponse((r) => r.url() === `${api}/api/v1/evidence-packets/${record.id}/download?format=${format}`
