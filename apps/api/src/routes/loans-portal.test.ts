@@ -18,6 +18,13 @@ interface State {
 }
 const ACTIVE_ASSIGNEE = "02b118d2-cad2-4ba7-9081-2c9097d07c61";
 const UNAVAILABLE_ASSIGNEE = "e05b8cc2-20d2-48f0-b29d-35af6a4d7f64";
+const FOREIGN_ASSIGNEE = "e05b8cc2-20d2-48f0-b29d-35af6a4d7f65";
+const INACTIVE_ASSIGNEE = "e05b8cc2-20d2-48f0-b29d-35af6a4d7f66";
+const staff = [
+  { id: ACTIVE_ASSIGNEE, companyId: "company-1", active: true, name: "Local processor" },
+  { id: FOREIGN_ASSIGNEE, companyId: "company-2", active: true, name: "Foreign processor" },
+  { id: INACTIVE_ASSIGNEE, companyId: "company-1", active: false, name: "Inactive processor" },
+];
 const state: State = { loans: [], rulesDocs: [], checks: [], docs: [], tasks: [], entityType: "broker", licenseStates: ["TX"], rulesLoaded: false };
 
 vi.mock("postgres", () => ({
@@ -34,7 +41,7 @@ vi.mock("postgres", () => ({
 
     if (q.includes("SELECT id FROM users WHERE company_id = ? AND is_active = true AND id = ANY(?::uuid[])")) {
       const [companyId, requested] = values;
-      return companyId === "company-1" && requested.includes(ACTIVE_ASSIGNEE) ? [{ id: ACTIVE_ASSIGNEE }] : [];
+      return staff.filter((u) => u.companyId === companyId && u.active && requested.includes(u.id)).map((u) => ({ id: u.id }));
     }
 
     // loan_documents (DISTINCT ON ... checklist enrichment)
@@ -94,22 +101,33 @@ vi.mock("postgres", () => ({
       const isAuto = q.includes("auto_key, created_by");
       const autoKey = isAuto ? values[5] : null;
       if (autoKey && state.tasks.find((t) => t.auto_key === autoKey)) return [];
-      const row = { id: `t-${state.tasks.length + 1}`, loan_id: values[1], title: values[2], task_type: isAuto ? values[3] : values[4], status: "open", auto_key: autoKey, due_at: null };
+      const row = { id: `t-${state.tasks.length + 1}`, company_id: values[0], loan_id: values[1], assigned_to: isAuto ? null : values[6], title: values[2], task_type: isAuto ? values[3] : values[4], status: "open", auto_key: autoKey, due_at: null };
       state.tasks.push(row);
       return [row];
     }
-    if (q.includes("SELECT id, auto_key FROM loan_tasks")) return state.tasks.filter((t) => t.auto_key && !["complete", "canceled"].includes(t.status));
+    if (q.includes("SELECT id, auto_key FROM loan_tasks")) return state.tasks.filter((t) => t.loan_id === values[0] && t.company_id === values[1] && t.auto_key && !["complete", "canceled"].includes(t.status));
     if (q.includes("SELECT status, due_at FROM loan_tasks")) return state.tasks.map((t) => ({ status: t.status, due_at: t.due_at }));
     if (q.includes("SELECT id, status FROM loan_tasks WHERE id = ?")) {
-      const [taskId] = values;
-      return state.tasks.filter((t) => t.id === taskId).map((t) => ({ id: t.id, status: t.status }));
+      const [taskId, loanId, companyId] = values;
+      return state.tasks.filter((t) => t.id === taskId && t.loan_id === loanId && t.company_id === companyId).map((t) => ({ id: t.id, status: t.status }));
     }
-    if (q.includes("FROM loan_tasks t LEFT JOIN users a")) return state.tasks;
+    if (q.includes("FROM loan_tasks t LEFT JOIN users a")) {
+      const [loanId, companyId] = values;
+      const scopedJoin = q.includes("a.company_id = t.company_id");
+      const scopedList = q.includes("t.company_id = ?");
+      return state.tasks.filter((t) => t.loan_id === loanId && (!scopedList || t.company_id === companyId)).map((t) => ({
+        ...t, assigned_to_name: staff.find((u) => u.id === t.assigned_to && (!scopedJoin || u.companyId === t.company_id))?.name ?? null,
+      }));
+    }
     if (q.includes("UPDATE loan_tasks SET status = 'complete'")) return [];
     if (q.includes("UPDATE loan_tasks SET")) {
-      const taskId = values[values.length - 1];
-      const t = state.tasks.find((x) => x.id === taskId);
-      if (t && q.includes("status = COALESCE")) t.status = "complete";
+      const scopedUpdate = q.includes("WHERE id = ? AND loan_id = ? AND company_id = ?");
+      const [taskId, loanId, companyId] = scopedUpdate ? values.slice(-3) : values.slice(-1);
+      const t = state.tasks.find((x) => x.id === taskId && (!scopedUpdate || (x.loan_id === loanId && x.company_id === companyId)));
+      if (t && q.includes("status = COALESCE")) {
+        if (values[0] != null) t.status = values[0];
+        if (values[2] === null || typeof values[2] === "string") t.assigned_to = values[2];
+      }
       return t ? [t] : [];
     }
 
@@ -238,8 +256,64 @@ describe("loan tasks", () => {
     expect(res.status).toBe(201);
   });
 
+  it("rejects foreign, inactive and missing task assignees before writing or auditing", async () => {
+    const env = createMockEnv();
+    const headers = await jsonHeaders("company_admin");
+    state.tasks = [{ id: "t-1", company_id: "company-1", loan_id: "loan-1", status: "open", assigned_to: ACTIVE_ASSIGNEE }];
+    for (const assignedTo of [FOREIGN_ASSIGNEE, INACTIVE_ASSIGNEE, UNAVAILABLE_ASSIGNEE]) {
+      expect((await app().request("/api/v1/loans/loan-1/tasks", {
+        method: "POST", headers, body: JSON.stringify({ title: "Call borrower", assignedTo }),
+      }, env)).status).toBe(400);
+      expect((await app().request("/api/v1/loans/loan-1/tasks/t-1", {
+        method: "PATCH", headers, body: JSON.stringify({ assignedTo }),
+      }, env)).status).toBe(400);
+    }
+    expect(state.tasks).toHaveLength(1);
+    expect(state.tasks[0].assigned_to).toBe(ACTIVE_ASSIGNEE);
+    expect((env.AUDIT_QUEUE as any).messages).toHaveLength(0);
+  });
+
+  it("allows local assignment, retaining it on an unrelated edit, and explicit clearing", async () => {
+    const env = createMockEnv();
+    const headers = await jsonHeaders("company_admin");
+    const created = await app().request("/api/v1/loans/loan-1/tasks", {
+      method: "POST", headers, body: JSON.stringify({ title: "Call borrower", assignedTo: ACTIVE_ASSIGNEE }),
+    }, env);
+    expect(created.status).toBe(201);
+    const task = ((await created.json()) as any).task;
+    expect(task.assigned_to).toBe(ACTIVE_ASSIGNEE);
+    const path = "/api/v1/loans/loan-1/tasks/" + task.id;
+    const edit = await app().request(path, { method: "PATCH", headers, body: JSON.stringify({ priority: "high" }) }, env);
+    expect(edit.status).toBe(200);
+    expect(((await edit.json()) as any).task.assigned_to).toBe(ACTIVE_ASSIGNEE);
+    const clear = await app().request(path, { method: "PATCH", headers, body: JSON.stringify({ assignedTo: null }) }, env);
+    expect(clear.status).toBe(200);
+    expect(((await clear.json()) as any).task.assigned_to).toBeNull();
+    const assign = await app().request(path, { method: "PATCH", headers, body: JSON.stringify({ assignedTo: ACTIVE_ASSIGNEE }) }, env);
+    expect(assign.status).toBe(200);
+    expect(((await assign.json()) as any).task.assigned_to).toBe(ACTIVE_ASSIGNEE);
+  });
+
+  it("never discloses a legacy foreign staff name or another company's task", async () => {
+    state.tasks = [
+      { id: "t-1", company_id: "company-1", loan_id: "loan-1", status: "open", assigned_to: FOREIGN_ASSIGNEE },
+      { id: "t-2", company_id: "company-2", loan_id: "loan-1", status: "open", assigned_to: FOREIGN_ASSIGNEE },
+    ];
+    const res = await app().request("/api/v1/loans/loan-1/tasks", { headers: await auth("company_admin") }, createMockEnv());
+    expect(res.status).toBe(200);
+    const tasks = ((await res.json()) as any).tasks;
+    expect(tasks.find((t: any) => t.id === "t-1").assigned_to_name).toBeNull();
+    expect(tasks.find((t: any) => t.id === "t-2")).toBeUndefined();
+    const env = createMockEnv();
+    const denied = await app().request("/api/v1/loans/loan-1/tasks/t-2", {
+      method: "PATCH", headers: await jsonHeaders("company_admin"), body: JSON.stringify({ assignedTo: ACTIVE_ASSIGNEE }),
+    }, env);
+    expect(denied.status).toBe(404);
+    expect((env.AUDIT_QUEUE as any).messages).toHaveLength(0);
+  });
+
   it("completes a task and emits the completed audit event", async () => {
-    state.tasks = [{ id: "t-1", loan_id: "loan-1", status: "open", auto_key: null, due_at: null }];
+    state.tasks = [{ id: "t-1", company_id: "company-1", loan_id: "loan-1", status: "open", auto_key: null, due_at: null }];
     const env = createMockEnv();
     const res = await app().request("/api/v1/loans/loan-1/tasks/t-1", { method: "PATCH", headers: await jsonHeaders("company_admin"), body: JSON.stringify({ status: "complete" }) }, env);
     expect(res.status).toBe(200);
