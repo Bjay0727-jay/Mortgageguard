@@ -28,60 +28,110 @@ documentRoutes.post("/upload/:loanId", requireCapability("uploadLoanDocument"), 
   const user = c.get("user");
   const loanId = c.req.param("loanId");
   const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
-  const [loan] = await sql`SELECT id FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId}`;
-  if (!loan) return c.json({ error: "Loan not found" }, 404);
+  try {
+    const [loan] = await sql`SELECT id FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId}`;
+    if (!loan) return c.json({ error: "Loan not found" }, 404);
 
-  const formData = await c.req.formData();
-  const file = formData.get("file") as unknown as File;
-  const documentType = formData.get("documentType") as unknown as string;
-  if (!file || !documentType) return c.json({ error: "file and documentType required" }, 400);
-  if (file.size > MAX_DOCUMENT_UPLOAD_BYTES) {
-    return c.json({ error: `File exceeds ${Math.floor(MAX_DOCUMENT_UPLOAD_BYTES / 1024 / 1024)}MB upload limit` }, 413);
+    const formData = await c.req.formData();
+    const file = formData.get("file") as unknown as File | string | null;
+    const documentType = formData.get("documentType");
+    const suppliedRequestId = formData.get("requestId");
+    if (!file || typeof file === "string" || typeof documentType !== "string" || !documentType || documentType.length > 100) {
+      return c.json({ error: "file and valid documentType required" }, 400);
+    }
+    if (suppliedRequestId !== null && (typeof suppliedRequestId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(suppliedRequestId))) {
+      return c.json({ error: "Invalid upload request ID" }, 400);
+    }
+    const requestId = suppliedRequestId || crypto.randomUUID();
+    if (file.size > MAX_DOCUMENT_UPLOAD_BYTES) {
+      return c.json({ error: `File exceeds ${Math.floor(MAX_DOCUMENT_UPLOAD_BYTES / 1024 / 1024)}MB upload limit` }, 413);
+    }
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const detectedMimeType = detectMimeType(bytes, file.type);
+    if (!detectedMimeType || !ALLOWED_DOCUMENT_MIME_TYPES.includes(detectedMimeType)) {
+      return c.json({ error: "Unsupported file type. Upload PDF, DOCX, PNG, JPG, or JPEG." }, 415);
+    }
+
+    const safeFileName = sanitizeFilename(file.name);
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", buffer)),
+      b => b.toString(16).padStart(2, "0")).join("");
+    const fingerprint = JSON.stringify([documentType, safeFileName, detectedMimeType, digest]);
+    // Persist the object identity before any put. If a write or commit fails,
+    // the same intent can resume at the same key; never delete an uncertain put.
+    const reserved = await sql.begin(async (transaction) => {
+      const tx = transaction as unknown as typeof sql;
+      const [owned] = await tx`SELECT id FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} FOR UPDATE`;
+      if (!owned) return null;
+      const [prior] = await tx`SELECT * FROM loan_document_uploads WHERE loan_id = ${loanId}
+        AND actor_id = ${user.userId} AND request_id = ${requestId}`;
+      if (prior) return prior;
+      const key = buildDocumentKey({
+        companyId: user.companyId, loanId, documentType, filename: safeFileName, mimeType: detectedMimeType,
+      });
+      const [created] = await tx`INSERT INTO loan_document_uploads (loan_id, actor_id, request_id, fingerprint, storage_key)
+        VALUES (${loanId}, ${user.userId}, ${requestId}, ${fingerprint}, ${key}) RETURNING *`;
+      return created;
+    });
+    if (!reserved) return c.json({ error: "Loan not found" }, 404);
+    if (reserved.fingerprint !== fingerprint) return c.json({ error: "Upload request already belongs to a different file or document type" }, 409);
+
+    const committed = await sql.begin(async (transaction) => {
+      const tx = transaction as unknown as typeof sql;
+      const [owned] = await tx`SELECT id FROM loans WHERE id = ${loanId} AND company_id = ${user.companyId} FOR UPDATE`;
+      if (!owned) return { kind: "not-found" as const };
+      const [receipt] = await tx`SELECT * FROM loan_document_uploads WHERE id = ${reserved.id}
+        AND loan_id = ${loanId} AND actor_id = ${user.userId} FOR UPDATE`;
+      if (!receipt) throw new Error("Missing upload receipt");
+      if (receipt.completed_at) {
+        const [document] = await tx`SELECT * FROM loan_documents WHERE id = ${receipt.id} AND loan_id = ${loanId}`;
+        // Do not resurrect a completed document that was subsequently removed.
+        return document ? { kind: "replayed" as const, document, replacedDocumentId: receipt.replaced_document_id }
+          : { kind: "removed" as const };
+      }
+      const [existing] = await tx`SELECT id FROM loan_documents WHERE loan_id = ${loanId}
+        AND document_type = ${documentType} ORDER BY uploaded_at DESC NULLS LAST, id DESC LIMIT 1`;
+      await c.env.DOCUMENTS.put(receipt.storage_key, bytes, { httpMetadata: { contentType: detectedMimeType } });
+      const [document] = await tx`INSERT INTO loan_documents (id, loan_id, document_type, file_name, file_path, file_size, mime_type, status, uploaded_by, uploaded_at)
+        VALUES (${receipt.id}, ${loanId}, ${documentType}, ${safeFileName}, ${receipt.storage_key}, ${file.size}, ${detectedMimeType}, 'uploaded', ${user.userId}, clock_timestamp()) RETURNING *`;
+      const replacedDocumentId = existing?.id || null;
+      const type: "document.replaced" | "document.uploaded" = existing ? "document.replaced" : "document.uploaded";
+      const action = existing ? "replace_document" : "upload_document";
+      const details = { documentType, documentId: document.id, replacedDocumentId, fileName: safeFileName,
+        fileSize: file.size, mimeType: detectedMimeType };
+      // Commit authoritative compliance state and audit history together.
+      // The optional legacy queue notification is not the durable write.
+      await syncDocumentChecks(tx, loanId);
+      const score = await calculateAndStoreScore(tx, loanId);
+      await tx`INSERT INTO loan_timeline (id, loan_id, event_type, description, metadata, performed_by, occurred_at)
+        VALUES (${document.id}, ${loanId}, ${type}, ${action}, ${tx.json({ ...details, ipAddress: auditBase(c, user, loanId).ipAddress })}, ${user.userId}, clock_timestamp())`;
+      await tx`UPDATE loan_document_uploads SET completed_at = clock_timestamp(), replaced_document_id = ${replacedDocumentId} WHERE id = ${receipt.id}`;
+      return { kind: "saved" as const, document, replacedDocumentId, score, type, action, details };
+    });
+    if (committed.kind === "not-found") return c.json({ error: "Loan not found" }, 404);
+    if (committed.kind === "removed") return c.json({ error: "This upload was already completed and later removed. Start a new upload if intended." }, 409);
+
+    // Cache failures are not failed writes. Retrying the same intent never
+    // writes a second document, nor sends another logical audit event.
+    if (committed.kind === "saved") {
+      const effects = await Promise.allSettled([
+        publishScoreCache(c.env, loanId, committed.score),
+        c.env.RULE_CACHE.delete(`checklist:${loanId}`),
+        c.env.COMPLIANCE_QUEUE.send({ type: committed.type, loanId, companyId: user.companyId,
+          payload: committed.details, timestamp: new Date().toISOString() }),
+        c.env.AUDIT_QUEUE.send({ type: committed.type, ...auditBase(c, user, loanId), action: committed.action,
+          details: committed.details, outboxId: committed.document.id }),
+      ]);
+      if (effects.some(result => result.status === "rejected")) console.error("Document saved; post-commit notification or cache refresh incomplete", committed.document.id);
+    } else {
+      await Promise.allSettled([c.env.RULE_CACHE.delete(`checklist:${loanId}`), c.env.RULE_CACHE.delete(`score:${loanId}`)]);
+    }
+    return c.json({ document: committed.document, replacedDocumentId: committed.replacedDocumentId },
+      committed.kind === "replayed" || committed.replacedDocumentId ? 200 : 201);
+  } finally {
+    await sql.end();
   }
-
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const detectedMimeType = detectMimeType(bytes, file.type);
-  if (!detectedMimeType || !ALLOWED_DOCUMENT_MIME_TYPES.includes(detectedMimeType)) {
-    return c.json({ error: "Unsupported file type. Upload PDF, DOCX, PNG, JPG, or JPEG." }, 415);
-  }
-
-  const safeFileName = sanitizeFilename(file.name);
-  const [existing] = await sql`
-    SELECT id, file_path FROM loan_documents
-    WHERE loan_id = ${loanId} AND document_type = ${documentType}
-    ORDER BY uploaded_at DESC
-    LIMIT 1`;
-
-  const key = buildDocumentKey({
-    companyId: user.companyId,
-    loanId,
-    documentType,
-    filename: safeFileName,
-    mimeType: detectedMimeType,
-  });
-  await c.env.DOCUMENTS.put(key, bytes, { httpMetadata: { contentType: detectedMimeType } });
-
-  // Replacement semantics (Option B): we keep prior rows untouched and insert a
-  // fresh row with a valid 'uploaded' status. Gate evaluation only counts the
-  // LATEST document per type (see computeGateSatisfaction), so the new upload
-  // supersedes the old one for gating without mutating history. Status is set
-  // explicitly (rather than relying on the column default) so a freshly uploaded
-  // document always satisfies the gate's valid-status filter.
-  const [doc] = await sql`
-    INSERT INTO loan_documents (loan_id, document_type, file_name, file_path, file_size, mime_type, status, uploaded_by)
-    VALUES (${loanId}, ${documentType}, ${safeFileName}, ${key}, ${file.size}, ${detectedMimeType}, 'uploaded', ${user.userId})
-    RETURNING *`;
-
-  const auditType = existing ? "document.replaced" : "document.uploaded";
-  await c.env.COMPLIANCE_QUEUE.send({ type: auditType, loanId, companyId: user.companyId, payload: { documentType, documentId: doc.id, replacedDocumentId: existing?.id || null }, timestamp: new Date().toISOString() });
-  await c.env.AUDIT_QUEUE.send({
-    type: auditType,
-    ...auditBase(c, user, loanId),
-    action: existing ? "replace_document" : "upload_document",
-    details: { documentType, documentId: doc.id, replacedDocumentId: existing?.id || null, fileName: safeFileName, fileSize: file.size, mimeType: detectedMimeType },
-  });
-
-  return c.json({ document: doc, replacedDocumentId: existing?.id || null }, existing ? 200 : 201);
 });
 
 documentRoutes.get("/:loanId", async (c) => {

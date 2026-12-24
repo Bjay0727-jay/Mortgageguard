@@ -253,6 +253,23 @@ CREATE TABLE IF NOT EXISTS loan_documents (
 CREATE INDEX IF NOT EXISTS idx_loan_documents_loan ON loan_documents(loan_id);
 CREATE INDEX IF NOT EXISTS idx_loan_documents_type ON loan_documents(document_type);
 
+-- Durable upload intent: reserved before object storage, completed in the
+-- same transaction as the document, checklist, score and audit entry.
+-- No FK to a document: the receipt must survive a later intentional delete.
+CREATE TABLE IF NOT EXISTS loan_document_uploads (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  loan_id UUID NOT NULL REFERENCES loans(id),
+  actor_id UUID NOT NULL REFERENCES users(id),
+  request_id UUID NOT NULL,
+  fingerprint TEXT NOT NULL,
+  storage_key TEXT NOT NULL,
+  replaced_document_id UUID,
+  completed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_loan_document_upload_intent
+  ON loan_document_uploads(loan_id, actor_id, request_id);
+
 -- Drizzle-defined columns kept in sync with db-setup (idempotent; Prompt 19).
 ALTER TABLE loans ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE loans ADD COLUMN IF NOT EXISTS tx_log_entry_date TIMESTAMPTZ;

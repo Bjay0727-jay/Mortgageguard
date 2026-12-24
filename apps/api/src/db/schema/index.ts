@@ -250,6 +250,21 @@ export const loanDocuments = pgTable("loan_documents", {
   index("loan_docs_type_idx").on(t.documentType),
 ]);
 
+// Internal upload receipts, scoped to the loan and initiating staff member.
+export const loanDocumentUploads = pgTable("loan_document_uploads", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  loanId: uuid("loan_id").notNull().references(() => loans.id),
+  actorId: uuid("actor_id").notNull().references(() => users.id),
+  requestId: uuid("request_id").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  storageKey: text("storage_key").notNull(),
+  replacedDocumentId: uuid("replaced_document_id"),
+  completedAt: timestamp("completed_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("idx_loan_document_upload_intent").on(t.loanId, t.actorId, t.requestId),
+]);
+
 // ─── COMPLIANCE CHECKS ───
 // Per-loan, per-rule validation results — the audit trail examiners review
 export const complianceChecks = pgTable("compliance_checks", {

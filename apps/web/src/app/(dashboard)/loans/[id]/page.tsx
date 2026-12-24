@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api";
@@ -202,6 +202,10 @@ function LoanDetailWorkspace({ id }: { id: string }) {
   const [uploadItem, setUploadItem] = useState<ChecklistItem | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadError, setUploadError] = useState("");
+  const uploadRequestId = useRef<string | null>(null);
+  const uploadInFlight = useRef(false);
+  const [savedUpload, setSavedUpload] = useState<{ id: string; name: string } | null>(null);
+  const [refreshingUpload, setRefreshingUpload] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
   const [gateReview, setGateReview] = useState<GateReview | null>(null);
@@ -359,6 +363,8 @@ function LoanDetailWorkspace({ id }: { id: string }) {
   }, [id]);
 
   function openUpload(item: ChecklistItem) {
+    if (savedUpload || uploadInFlight.current) return;
+    uploadRequestId.current = null;
     setUploadItem(item);
     setSelectedFile(null);
     setUploadError("");
@@ -374,13 +380,15 @@ function LoanDetailWorkspace({ id }: { id: string }) {
   }
 
   function closeUpload() {
-    if (uploading) return;
+    if (uploadInFlight.current) return;
+    uploadRequestId.current = null;
     setUploadItem(null);
     setSelectedFile(null);
     setUploadError("");
   }
 
   function handleFileChange(file: File | null) {
+    uploadRequestId.current = null;
     setSelectedFile(null);
     setUploadError("");
     if (!file) return;
@@ -392,26 +400,48 @@ function LoanDetailWorkspace({ id }: { id: string }) {
       setUploadError(`File is too large. Maximum size is ${formatBytes(MAX_UPLOAD_BYTES)}.`);
       return;
     }
+    uploadRequestId.current = crypto.randomUUID();
     setSelectedFile(file);
   }
 
+  async function refreshSavedUpload() {
+    setRefreshingUpload(true);
+    try {
+      await refreshAfterUpload();
+      setSavedUpload(null);
+    } catch {
+      // Never advance using an old gate preview, and never repost a saved file.
+      setGateReview(null);
+      toast({ variant: "error", title: "Document saved; refresh incomplete", description: "Retry the loan refresh without uploading the file again." });
+    } finally {
+      setRefreshingUpload(false);
+    }
+  }
+
   async function handleUpload() {
-    if (!uploadItem || !selectedFile) return;
+    if (!uploadItem || !selectedFile || !uploadRequestId.current || uploadInFlight.current) return;
+    uploadInFlight.current = true;
     setUploading(true);
     setUploadError("");
     try {
       const fd = new FormData();
       fd.append("file", selectedFile);
       fd.append("documentType", uploadItem.documentType);
-      await api.upload(`/api/v1/documents/upload/${id}`, fd);
-      await refreshAfterUpload();
-      toast({ variant: "success", title: "Document uploaded", description: `${uploadItem.displayName} uploaded successfully.` });
-      closeUpload();
+      fd.append("requestId", uploadRequestId.current);
+      const result = await api.upload<{ document: { id: string } }>(`/api/v1/documents/upload/${id}`, fd);
+      // A confirmed save closes the write path, independently of later reads.
+      setSavedUpload({ id: result.document.id, name: uploadItem.displayName });
+      uploadRequestId.current = null;
+      setUploadItem(null);
+      setSelectedFile(null);
+      toast({ variant: "success", title: "Document saved", description: `${uploadItem.displayName} uploaded successfully.` });
+      await refreshSavedUpload();
     } catch (e: any) {
-      const message = e.message || "Upload failed";
+      const message = e.message || "Upload not confirmed";
       setUploadError(message);
-      toast({ variant: "error", title: "Upload failed", description: message });
+      toast({ variant: "error", title: "Upload not confirmed", description: "Retry with the same selected file to recover this upload. " + message });
     } finally {
+      uploadInFlight.current = false;
       setUploading(false);
     }
   }
@@ -510,7 +540,7 @@ function LoanDetailWorkspace({ id }: { id: string }) {
             </Button>
           )}
           {canUploadDocuments && (
-            <Button size="sm" onClick={() => openUpload(item)}>{item.uploaded ? "Replace" : "Upload"}</Button>
+            <Button size="sm" onClick={() => openUpload(item)} disabled={!!savedUpload}>{item.uploaded ? "Replace" : "Upload"}</Button>
           )}
         </div>
       ),
@@ -537,6 +567,13 @@ function LoanDetailWorkspace({ id }: { id: string }) {
           )}
         </div>
       </div>
+
+      {savedUpload && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[var(--amb-pl)] p-3 text-sm">
+          <span><strong>{savedUpload.name} saved.</strong> <span className="text-xs">Receipt {savedUpload.id.slice(0, 8)}.</span> {refreshingUpload ? "Refreshing loan…" : "Loan details could not be refreshed. Retry without uploading again."}</span>
+          <Button variant="secondary" size="sm" onClick={refreshSavedUpload} loading={refreshingUpload} disabled={uploading}>Retry refresh</Button>
+        </div>
+      )}
 
       <Card className="grid gap-4 sm:grid-cols-3">
         <div>
@@ -701,7 +738,7 @@ function LoanDetailWorkspace({ id }: { id: string }) {
                     </div>
                     <div className="flex gap-1.5">
                       <Button size="sm" variant="secondary" onClick={() => downloadDocument(c)} loading={downloadingDocId === c.documentId}>Download</Button>
-                      {canUploadDocuments && <Button size="sm" variant="secondary" onClick={() => openUpload(c)}>Replace</Button>}
+                      {canUploadDocuments && <Button size="sm" variant="secondary" onClick={() => openUpload(c)} disabled={!!savedUpload}>Replace</Button>}
                     </div>
                   </li>
                 );
@@ -932,7 +969,7 @@ function LoanDetailWorkspace({ id }: { id: string }) {
                           </p>
                         </div>
                         {canUploadDocuments && checklistItem && (
-                          <Button size="sm" onClick={() => openUpload(checklistItem)}>Upload</Button>
+                          <Button size="sm" onClick={() => openUpload(checklistItem)} disabled={!!savedUpload}>Upload</Button>
                         )}
                       </div>
                     );
@@ -1004,7 +1041,7 @@ function LoanDetailWorkspace({ id }: { id: string }) {
         aria-label="Loan actions"
       >
         {canUploadDocuments && (
-          <Button variant="secondary" className="flex-1" onClick={quickUpload}>Upload Doc</Button>
+          <Button variant="secondary" className="flex-1" onClick={quickUpload} disabled={!!savedUpload}>Upload Doc</Button>
         )}
         {showAdvance && (
           <Button className="flex-1" onClick={() => openGateReview(nextStage!)} loading={gateLoading}>

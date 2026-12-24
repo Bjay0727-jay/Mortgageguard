@@ -395,31 +395,40 @@ export async function initializeComplianceChecks(
 ): Promise<number> {
   const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
   try {
-    return await sql.begin(async (transaction) => {
+    const result = await sql.begin(async (transaction) => {
       // postgres.js transactions are callable tags at runtime.
-      const tx = transaction as unknown as (parts: TemplateStringsArray, ...params: (string | number | null)[]) => Promise<Record<string, string>[]>;
+      const tx = transaction as unknown as typeof sql;
       // Serialize initialization for this loan, including concurrent redeliveries.
       const [loan] = await tx`SELECT property_state, loan_type, loan_purpose, loan_product FROM loans
         WHERE id = ${loanId} AND company_id = ${companyId} FOR UPDATE`;
       if (!loan) throw new Error("Checklist creation event has no matching loan");
       const checklist = await resolveChecklist(loan.property_state, loan.loan_type, loan.loan_purpose, loan.loan_product, env);
 
+      const addedIds: string[] = [];
       for (const item of checklist) {
-        await tx`
+        const added = await tx`
           INSERT INTO compliance_checks (loan_id, state_rule_id, required_document_id, check_type, result)
           SELECT ${loanId}, ${item.stateRuleId}, ${item.requiredDocumentId}, 'document_present', 'pending'
           WHERE NOT EXISTS (
             SELECT 1 FROM compliance_checks
             WHERE loan_id = ${loanId} AND required_document_id = ${item.requiredDocumentId}
               AND check_type = 'document_present'
-          )
+          ) RETURNING id
         `;
+        addedIds.push(...added.map(row => row.id as string));
       }
 
       await tx`UPDATE loans SET docs_required = ${checklist.length}, updated_at = NOW()
         WHERE id = ${loanId} AND docs_required IS DISTINCT FROM ${checklist.length}`;
-      return checklist.length;
+      // Do not reset existing reviewed checks on a replay. A document may
+      // already exist when the new checklist rows are first initialized.
+      if (addedIds.length === 0) return { count: checklist.length, score: null };
+      await syncDocumentChecks(tx, loanId, addedIds);
+      const score = await calculateAndStoreScore(tx, loanId);
+      return { count: checklist.length, score };
     });
+    if (result.score) await Promise.allSettled([publishScoreCache(env, loanId, result.score), env.RULE_CACHE.delete(cacheKey.checklist(loanId))]);
+    return result.count;
   } finally {
     await sql.end();
   }
@@ -429,7 +438,7 @@ export async function initializeComplianceChecks(
 // Passes or reopens each check using the gate's rule: the latest document of the
 // type must have a valid status. Waived and N/A checks are left alone.
 // Literal results, not a computed value, so this works for enum and varchar columns.
-export async function syncDocumentChecks(sql: ReturnType<typeof postgres>, loanId: string): Promise<void> {
+export async function syncDocumentChecks(sql: ReturnType<typeof postgres>, loanId: string, checkIds?: string[]): Promise<void> {
   const documents = await sql`
     SELECT document_type as "documentType", status::text as "status", uploaded_at as "uploadedAt"
     FROM loan_documents WHERE loan_id = ${loanId}`;
@@ -437,7 +446,8 @@ export async function syncDocumentChecks(sql: ReturnType<typeof postgres>, loanI
     SELECT cc.id, cc.result::text as "result", cc.required_document_id as "requiredDocumentId",
       rd.document_type as "documentType", rd.display_name as "displayName"
     FROM compliance_checks cc JOIN required_documents rd ON rd.id = cc.required_document_id
-    WHERE cc.loan_id = ${loanId} AND cc.result::text IN ('pass', 'pending')`;
+    WHERE cc.loan_id = ${loanId} AND cc.result::text IN ('pass', 'pending')
+      AND (${checkIds === undefined} OR cc.id = ANY(string_to_array(${(checkIds ?? []).join(",")}, ',')::uuid[]))`;
   const { unsatisfied } = computeGateSatisfaction({
     requirements: checks as unknown as GateRequirementRow[],
     documents: documents as unknown as LoanDocumentRow[],
@@ -464,15 +474,21 @@ export async function processComplianceEvent(event: ComplianceEvent, env: Env): 
     case "document.replaced": {
       const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
 
-      // From the documents on file now, not the message: the upload may have been
-      // deleted before this ran.
-      await syncDocumentChecks(sql, event.loanId);
-
-      // Recalculate score
-      await calculateScore(event.loanId, env);
-
-      // Invalidate checklist cache
-      await env.RULE_CACHE.delete(cacheKey.checklist(event.loanId));
+      try {
+        const score = await sql.begin(async (transaction) => {
+          const tx = transaction as unknown as typeof sql;
+          const [loan] = await tx`SELECT id FROM loans WHERE id = ${event.loanId} AND company_id = ${event.companyId} FOR UPDATE`;
+          if (!loan) throw new Error("Document event has no matching loan");
+          // Re-read current documents under the same lock as upload/deletion.
+          // Delayed or repeated events cannot restore a deleted document.
+          await syncDocumentChecks(tx, event.loanId);
+          return calculateAndStoreScore(tx, event.loanId);
+        });
+        await publishScoreCache(env, event.loanId, score);
+        await env.RULE_CACHE.delete(cacheKey.checklist(event.loanId));
+      } finally {
+        await sql.end();
+      }
       break;
     }
     case "score.recalculate": {
