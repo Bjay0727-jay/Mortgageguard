@@ -27,10 +27,13 @@ vi.mock("../services/compliance-engine", async (importOriginal) => {
 const state = {
   loans: [{ id: "loan-1", company_id: "company-1", property_state: "TX", loan_type: "fixed", loan_purpose: "purchase", loan_product: "conventional" }],
   documents: [] as any[],
+  timeline: [] as any[],
+  failCommit: false,
 };
 
 vi.mock("postgres", () => ({
-  default: vi.fn(() => async (strings: TemplateStringsArray, ...values: any[]) => {
+  default: vi.fn(() => {
+    const sql = async (strings: TemplateStringsArray, ...values: any[]) => {
     const query = strings.join("?").replace(/\s+/g, " ").trim();
 
     if (query.includes("SELECT id FROM loans WHERE id = ? AND company_id = ?")) {
@@ -100,7 +103,28 @@ vi.mock("postgres", () => ({
       return [];
     }
 
+    if (query.includes("INSERT INTO loan_timeline")) {
+      state.timeline.push({ query, values });
+      return [];
+    }
     return [];
+    };
+    return Object.assign(sql, {
+      begin: async (fn: (tx: typeof sql) => Promise<unknown>) => {
+        const docs = [...state.documents], timeline = [...state.timeline];
+        try {
+          const result = await fn(sql);
+          if (state.failCommit) throw new Error("synthetic commit failure");
+          return result;
+        } catch (error) {
+          state.documents = docs;
+          state.timeline = timeline;
+          throw error;
+        }
+      },
+      end: async () => {},
+      json: (value: unknown) => value,
+    });
   }),
 }));
 
@@ -138,6 +162,8 @@ describe("document routes", () => {
   beforeEach(() => {
     state.loans = [{ id: "loan-1", company_id: "company-1", property_state: "TX", loan_type: "fixed", loan_purpose: "purchase", loan_product: "conventional" }];
     state.documents = [];
+    state.timeline = [];
+    state.failCommit = false;
   });
 
   it("upload valid file succeeds", async () => {
@@ -227,4 +253,58 @@ describe("document routes", () => {
     expect(checklist.checklist[0].fileName).toBe("second.pdf");
     expect(checklist.checklist[0].status).toBe("uploaded");
   });
+  it("does not remove storage bytes when the database transaction fails", async () => {
+    const app = createApp();
+    const env = createMockEnv();
+    const token = await makeToken("company_admin");
+    await upload(app, env, token, pdfFile("original.pdf"));
+    const key = state.documents[0].file_path;
+    const remove = vi.spyOn(env.DOCUMENTS, "delete");
+    state.failCommit = true;
+    const failed = await app.request("/api/v1/documents/loan-1/doc-1", { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }, env);
+    expect(failed.status).toBe(500);
+    expect(remove).not.toHaveBeenCalled();
+    expect(state.documents).toHaveLength(1);
+    expect(state.timeline).toHaveLength(0);
+    expect(await env.DOCUMENTS.head(key)).not.toBeNull();
+  });
+
+  it("commits metadata and the recovery receipt before storage deletion", async () => {
+    const app = createApp();
+    const env = createMockEnv();
+    const token = await makeToken("company_admin");
+    await upload(app, env, token, pdfFile("original.pdf"));
+    const key = state.documents[0].file_path;
+    const originalDelete = env.DOCUMENTS.delete.bind(env.DOCUMENTS);
+    vi.spyOn(env.DOCUMENTS, "delete").mockImplementation(async (path) => {
+      expect(state.documents).toHaveLength(0);
+      expect(state.timeline).toHaveLength(1);
+      await originalDelete(path);
+    });
+    const denied = await app.request("/api/v1/documents/loan-1/doc-1", { method: "DELETE", headers: { Authorization: `Bearer ${await makeToken("company_admin", "company-2")}` } }, env);
+    expect(denied.status).toBe(404);
+    expect(state.documents).toHaveLength(1);
+    const res = await app.request("/api/v1/documents/loan-1/doc-1", { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }, env);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ success: true, storageCleanup: "completed" });
+    expect(state.timeline).toHaveLength(2);
+    expect(await env.DOCUMENTS.head(key)).toBeNull();
+  });
+
+  it("reports pending cleanup and retains a recovery receipt if object deletion fails", async () => {
+    const app = createApp();
+    const env = createMockEnv();
+    const token = await makeToken("company_admin");
+    await upload(app, env, token, pdfFile("original.pdf"));
+    const key = state.documents[0].file_path;
+    vi.spyOn(env.DOCUMENTS, "delete").mockRejectedValue(new Error("synthetic storage outage"));
+    const res = await app.request("/api/v1/documents/loan-1/doc-1", { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }, env);
+    expect(res.status).toBe(202);
+    expect(await res.json()).toMatchObject({ success: true, storageCleanup: "pending" });
+    expect(state.documents).toHaveLength(0);
+    expect(await env.DOCUMENTS.head(key)).not.toBeNull();
+    expect(state.timeline).toHaveLength(1);
+    expect(state.timeline[0].values[1]).toMatchObject({ documentId: "doc-1", storageKey: key, storageCleanup: "pending" });
+  });
+
 });

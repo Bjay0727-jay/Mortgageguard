@@ -94,3 +94,13 @@ export function buildDocumentKey(args: {
     `${timestamp}-${id}-${basename}.${extension}`,
   ].join("/");
 }
+
+// Recovery keys are internal reconciliation data, not borrower/audit-export
+// fields. Keep the status/document identity visible without exposing the key.
+export function publicDocumentAuditEvent<T extends Record<string, unknown>>(event: T): T {
+  const eventType = event.event_type ?? event.eventType;
+  const metadata = event.metadata;
+  if (eventType !== "document.deleted" || !metadata || typeof metadata !== "object" || Array.isArray(metadata)) return event;
+  const { storageKey: _internalKey, ...publicMetadata } = metadata as Record<string, unknown>;
+  return { ...event, metadata: publicMetadata };
+}

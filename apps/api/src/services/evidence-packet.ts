@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────
 import postgres from "postgres";
 import type { Env } from "../env";
+import { publicDocumentAuditEvent } from "../lib/documents";
 
 export interface PacketScoreBreakdown {
   score: number;
@@ -119,7 +120,7 @@ export async function buildLoanEvidencePacket(loanId: string, companyId: string,
     complianceChecklist: checklistRows,
     documents: documents as unknown as Record<string, unknown>[],
     scoreBreakdown: scoreFromChecks(checks as unknown as { result: string; weight: unknown }[]),
-    timeline: timeline as unknown as Record<string, unknown>[],
+    timeline: timeline.map(publicDocumentAuditEvent),
     exceptions: { waivers, overrides },
     ruleCitations: [...citationMap.values()],
   };

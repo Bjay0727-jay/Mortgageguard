@@ -15,6 +15,7 @@ import { deriveConditionalDocuments } from "../lib/loan-conditional-docs";
 import { deriveTransactionLogCompleteness } from "../lib/transaction-log-integrity";
 import { deriveLoanIntegrity } from "../lib/loan-integrity";
 import { tryCreateOutboxEvent } from "../lib/outbox";
+import { publicDocumentAuditEvent } from "../lib/documents";
 import {
   LOAN_STAGES,
   type LoanStage,
@@ -585,7 +586,7 @@ loanRoutes.get("/:id/timeline", async (c) => {
 
   const [{ total }] = await sql`SELECT COUNT(*) as total FROM loan_timeline WHERE loan_id = ${loanId} AND (${patterns}::text[] IS NULL OR event_type ILIKE ANY(${patterns}::text[]))`;
 
-  return c.json({ events, pagination: { total: Number(total), limit, offset }, filter: { type } });
+  return c.json({ events: events.map(publicDocumentAuditEvent), pagination: { total: Number(total), limit, offset }, filter: { type } });
 });
 
 // ─────────────────────────────────────────────────────────────
