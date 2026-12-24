@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import postgres from "postgres";
 import type { Env } from "../env";
 import { requireCapability } from "../middleware/auth";
-import { calculateScore, syncDocumentChecks } from "../services/compliance-engine";
+import { calculateAndStoreScore, publishScoreCache, syncDocumentChecks } from "../services/compliance-engine";
 import {
   ALLOWED_DOCUMENT_MIME_TYPES,
   buildDocumentKey,
@@ -131,21 +131,61 @@ documentRoutes.delete("/:loanId/:docId", requireCapability("deleteLoanDocument")
   const loanId = c.req.param("loanId");
   const docId = c.req.param("docId");
   const sql = postgres(c.env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
-  const [doc] = await sql`SELECT ld.* FROM loan_documents ld JOIN loans l ON l.id = ld.loan_id WHERE ld.id = ${docId} AND ld.loan_id = ${loanId} AND l.company_id = ${user.companyId}`;
-  if (!doc) return c.json({ error: "Document not found" }, 404);
-  await c.env.DOCUMENTS.delete(doc.file_path);
-  // Reopen the requirement with the deletion so the score can't keep credit for it.
-  await sql.begin(async (transaction) => {
-    const tx = transaction as unknown as typeof sql;
-    await tx`DELETE FROM loan_documents WHERE id = ${docId}`;
-    await syncDocumentChecks(tx, loanId);
-  });
-  await calculateScore(loanId, c.env);
-  await c.env.AUDIT_QUEUE.send({
-    type: "document.deleted",
-    ...auditBase(c, user, loanId),
-    action: "delete_document",
-    details: { documentId: doc.id, documentType: doc.document_type, fileName: doc.file_name },
-  });
-  return c.json({ success: true });
+  try {
+    // Authorize and lock the record in the same transaction that removes it.
+    // If the transaction fails (or its outcome is uncertain), never delete bytes.
+    const removal = await sql.begin(async (transaction) => {
+      const tx = transaction as unknown as typeof sql;
+      const [doc] = await tx`SELECT ld.* FROM loan_documents ld JOIN loans l ON l.id = ld.loan_id
+        WHERE ld.id = ${docId} AND ld.loan_id = ${loanId} AND l.company_id = ${user.companyId}
+        FOR UPDATE OF ld, l`;
+      if (!doc) return null;
+      await tx`DELETE FROM loan_documents WHERE id = ${docId} AND loan_id = ${loanId}`;
+      await syncDocumentChecks(tx, loanId);
+      const score = await calculateAndStoreScore(tx, loanId);
+
+      // Durable, tenant-scoped recovery receipt before any object deletion.
+      // A pending receipt means the bytes have not been confirmed removed.
+      const details = {
+        documentId: doc.id, documentType: doc.document_type, fileName: doc.file_name,
+        storageKey: doc.file_path, storageCleanup: doc.file_path ? "pending" : "not_required",
+        ipAddress: auditBase(c, user, loanId).ipAddress,
+      };
+      await tx`INSERT INTO loan_timeline (loan_id, event_type, description, metadata, performed_by)
+        VALUES (${loanId}, 'document.deleted', 'delete_document', ${tx.json(details)}, ${user.userId})`;
+      return { doc, score };
+    });
+    if (!removal) return c.json({ error: "Document not found" }, 404);
+    const { doc, score } = removal;
+
+    // The database is now authoritative; a cache outage must not turn a
+    // committed removal into a false failed-delete response.
+    const cache = await Promise.allSettled([
+      publishScoreCache(c.env, loanId, score),
+      c.env.RULE_CACHE.delete(`checklist:${loanId}`),
+    ]);
+    if (cache.some((result) => result.status === "rejected")) {
+      console.error("Document removal committed; cache refresh incomplete", docId);
+    }
+
+    if (!doc.file_path) return c.json({ success: true, storageCleanup: "not_required" });
+    try {
+      await c.env.DOCUMENTS.delete(doc.file_path);
+      // Keep the initial receipt immutable and record the confirmed cleanup.
+      const details = { documentId: doc.id, storageCleanup: "completed" };
+      await sql`INSERT INTO loan_timeline (loan_id, event_type, description, metadata, performed_by)
+        VALUES (${loanId}, 'document.storage_cleanup_completed', 'delete_document_storage', ${sql.json(details)}, ${user.userId})`;
+      return c.json({ success: true, storageCleanup: "completed" });
+    } catch {
+      // The object or confirmation may have failed. It no longer counts toward
+      // the loan, and the original recovery receipt retains the exact key.
+      console.error("Document removal committed; storage cleanup unconfirmed", docId);
+      return c.json({
+        success: true, storageCleanup: "pending",
+        message: "Document removed from the loan. Storage cleanup is not confirmed.",
+      }, 202);
+    }
+  } finally {
+    await sql.end();
+  }
 });

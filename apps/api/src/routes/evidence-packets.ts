@@ -4,7 +4,7 @@ import { zValidator } from "@hono/zod-validator";
 import { connectWithArrays } from "../lib/db";
 import type { Env } from "../env";
 import { requireCapability } from "../middleware/auth";
-import { sanitizePathSegment } from "../lib/documents";
+import { sanitizePathSegment, publicDocumentAuditEvent } from "../lib/documents";
 import { deriveTransactionLogCompleteness, type TxLogLoan } from "../lib/transaction-log-integrity";
 import { deriveDeadlineStatus } from "../lib/reporting-deadlines";
 import {
@@ -191,7 +191,7 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
         gate,
         tasks: tasks as any[],
         citations: [...citationMap.values()],
-        auditTrail: timeline as any[],
+        auditTrail: timeline.map(publicDocumentAuditEvent),
         rulesLoaded,
         expectedChecklistSize: Number(loan.docs_required ?? 0),
       });

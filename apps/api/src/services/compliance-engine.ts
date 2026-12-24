@@ -316,6 +316,17 @@ export async function calculateScore(
 ): Promise<ComplianceScore> {
   const sql = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
 
+  const result = await calculateAndStoreScore(sql, loanId);
+  await publishScoreCache(env, loanId, result);
+  return result;
+}
+
+// Allow document metadata, checks and the persisted score to commit together.
+// No KV side effects here: callers may still be inside a database transaction.
+export async function calculateAndStoreScore(
+  sql: ReturnType<typeof postgres>,
+  loanId: string,
+): Promise<ComplianceScore> {
   const results = await sql`
     SELECT
       cc.result,
@@ -366,14 +377,11 @@ export async function calculateScore(
     WHERE id = ${loanId}
   `;
 
-  // Cache score
-  await env.RULE_CACHE.put(
-    cacheKey.score(loanId),
-    JSON.stringify({ score, totalWeight, satisfiedWeight, breakdown }),
-    { expirationTtl: 300 } // 5 min cache for scores
-  );
-
   return { score, totalWeight, satisfiedWeight, breakdown };
+}
+
+export async function publishScoreCache(env: Env, loanId: string, result: ComplianceScore): Promise<void> {
+  await env.RULE_CACHE.put(cacheKey.score(loanId), JSON.stringify(result), { expirationTtl: 300 });
 }
 
 // ─── Initialize Compliance Checks ───
