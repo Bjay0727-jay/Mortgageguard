@@ -81,6 +81,7 @@ async function main() {
       };
     };
     let failStorageDelete = false;
+    let failUploadQueues = false;
     const bucket = (kind: string) => {
       const objects = new Map<string, BodyInit>();
       return {
@@ -127,8 +128,8 @@ async function main() {
       COMPLIANCE_QUEUE_NAME: complianceQueue,
       AUDIT_QUEUE_NAME: auditQueue,
       SESSIONS: kv(), RULE_CACHE: kv(), DOCUMENTS: docs, EXPORTS: exports,
-      COMPLIANCE_QUEUE: { send: async (event: ComplianceEvent) => { complianceMessages.push(event); } },
-      AUDIT_QUEUE: { send: async (event: AuditEvent) => { auditMessages.push(event); } },
+      COMPLIANCE_QUEUE: { send: async (event: ComplianceEvent) => { if (failUploadQueues && event.type.startsWith("document.")) throw Error("synthetic compliance send failure"); complianceMessages.push(event); } },
+      AUDIT_QUEUE: { send: async (event: AuditEvent) => { if (failUploadQueues && ["document.uploaded", "document.replaced"].includes(event.type)) throw Error("synthetic audit send failure"); auditMessages.push(event); } },
     } as unknown as Env;
     const request = (path: string, body?: object, token?: string, method = body ? "POST" : "GET") =>
       invoke(() => worker.fetch(new Request("http://localhost/api/v1" + path, {
@@ -178,11 +179,12 @@ async function main() {
     const [required] = await sql`SELECT rd.document_type, cc.id AS check_id FROM compliance_checks cc JOIN required_documents rd ON rd.id=cc.required_document_id WHERE cc.loan_id=${loan.id} AND rd.is_mandatory=true ORDER BY rd.weight DESC LIMIT 1`;
     assert.ok(required);
     const rows = async () => await sql`SELECT id, file_name, file_path, status, document_type FROM loan_documents WHERE loan_id = ${loan.id}`;
-    const upload = (name: string, type: string) => {
+    const upload = (name: string, type: string, requestId?: string, token = cedar, content = syntheticPdf()) => {
       const fd = new FormData();
-      fd.append("file", new File([syntheticPdf()], name, { type: "application/pdf" }));
+      fd.append("file", new File([content], name, { type: "application/pdf" }));
       fd.append("documentType", type);
-      return request("/documents/upload/" + loan.id, fd, cedar);
+      if (requestId) fd.append("requestId", requestId);
+      return request("/documents/upload/" + loan.id, fd, token);
     };
     const download = (id: string, token = cedar) => request("/documents/" + loan.id + "/" + id + "/download", undefined, token);
     const original = await upload("fictional-original.pdf", required.document_type);
@@ -290,8 +292,97 @@ async function main() {
     assert.equal(legacy.status, 201);
     assert.ok(!(await legacy.text()).includes(replacementRow.file_path));
     console.log(JSON.stringify({case:"receipt-visibility",timeline:true,packetJson:true,packetHtml:true,legacyExport:true,internalKeyHidden:true,otherBrokerageDenied:true}));
+    // Failure after the object put leaves a durable, pending receipt. Same
+    // operation resumes at the exact key, never creating a second object.
+    const intent = crypto.randomUUID();
+    const beforeObjects = docs.objects.size;
+    await sql.unsafe(`CREATE FUNCTION synthetic_fail_doc_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic metadata failure'; END $$;
+      CREATE TRIGGER synthetic_fail_doc_insert BEFORE INSERT ON loan_documents FOR EACH ROW EXECUTE FUNCTION synthetic_fail_doc_insert();`);
+    assert.equal((await upload("fictional-retry.pdf", required.document_type, intent)).status, 500);
+    const [reserved] = await sql`SELECT * FROM loan_document_uploads WHERE loan_id=${loan.id} AND request_id=${intent}`;
+    assert.equal(reserved.completed_at, null);
+    assert.equal((await rows()).length, 0);
+    assert.equal(docs.objects.size, beforeObjects + 1);
+    assert.ok(docs.objects.has(reserved.storage_key));
+    assert.equal((await download(reserved.id)).status, 404);
+    assert.equal((await upload("fictional-retry.pdf", required.document_type, intent, elm)).status, 404);
+    await sql.unsafe("DROP TRIGGER synthetic_fail_doc_insert ON loan_documents; DROP FUNCTION synthetic_fail_doc_insert();");
+    failUploadQueues = true;
+    const recovered = await upload("fictional-retry.pdf", required.document_type, intent);
+    assert.equal(recovered.status, 201);
+    const recoveredDoc = (await recovered.json() as any).document;
+    assert.equal(recoveredDoc.id, reserved.id);
+    assert.equal(recoveredDoc.file_path, reserved.storage_key);
+    assert.equal(docs.objects.size, beforeObjects + 1);
+    assert.equal((await sql`SELECT result FROM compliance_checks WHERE id=${required.check_id}`)[0].result, "pass");
+    assert.equal(await (await download(recoveredDoc.id)).text(), syntheticPdf());
+    assert.equal((await download(recoveredDoc.id, elm)).status, 404);
+    const auditCount = async (docId: string) => (await sql`SELECT count(*)::int n FROM loan_timeline
+      WHERE loan_id=${loan.id} AND event_type IN ('document.uploaded','document.replaced') AND metadata->>'documentId'=${docId}`)[0].n;
+    assert.equal(await auditCount(recoveredDoc.id), 1);
+    failUploadQueues = false;
+    const replay = await upload("fictional-retry.pdf", required.document_type, intent);
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json() as any).document.id, recoveredDoc.id);
+    assert.equal((await rows()).length, 1);
+    assert.equal(await auditCount(recoveredDoc.id), 1);
+    assert.equal((await upload("fictional-retry.pdf", required.document_type, intent, cedar, syntheticPdf()+"different")).status, 409);
+    assert.equal((await upload("fictional-other.pdf", required.document_type, intent)).status, 409);
+    assert.equal(docs.objects.size, beforeObjects + 1);
+    console.log(JSON.stringify({case:"upload-metadata-rollback-resume-and-queue-outage",sameObject:true,sameDocument:true,auditCount:1,bytesMatch:true,otherBrokerageDenied:true,conflictingIntentDenied:true}));
+
+    // Two identical requests in flight are one logical revision, but a fresh
+    // request ID with the same bytes is a deliberate replacement.
+    const nextIntent = crypto.randomUUID();
+    const concurrent = await Promise.all([1,2].map(() => upload("fictional-retry.pdf", required.document_type, nextIntent)));
+    assert.deepEqual(concurrent.map(r => r.status), [200,200]);
+    const responses = await Promise.all(concurrent.map(r => r.json() as Promise<any>));
+    assert.equal(responses[0].document.id, responses[1].document.id);
+    const nextId = responses[0].document.id;
+    assert.notEqual(nextId, recoveredDoc.id);
+    assert.equal(responses[0].replacedDocumentId, recoveredDoc.id);
+    assert.equal((await rows()).length, 2);
+    assert.equal(docs.objects.size, beforeObjects + 2);
+    const auditMessage = auditMessages.find(m => m.type === "document.replaced" && m.details.documentId === nextId)!;
+    assert.ok(auditMessage);
+    await invoke(() => worker.queue(batch(auditQueue, auditMessage), env));
+    await invoke(() => worker.queue(batch(auditQueue, auditMessage), env));
+    assert.equal(await auditCount(nextId), 1);
+    failStorageDelete = false;
+    assert.equal((await remove(nextId)).status, 200);
+    assert.equal((await upload("fictional-retry.pdf", required.document_type, nextIntent)).status, 409);
+    assert.equal((await rows()).length, 1);
+    assert.equal(await (await download(recoveredDoc.id)).text(), syntheticPdf());
+    console.log(JSON.stringify({case:"concurrent-replay-explicit-revision-deleted-replay",oneNewRevision:true,oneAudit:true,noResurrection:true,originalIntact:true}));
+    // A broker can upload before the original loan.created queue delivery.
+    // The later initialization only credits newly created checks, not prior
+    // reviewed results. The upload queue itself can remain unavailable.
+    const delayedLoanResponse = await request("/loans", {
+      loanNumber: "SYNTHETIC-DELAYED", borrowerFirstName: "Example", borrowerLastName: "Delayed",
+      propertyAddress: "2 Fictional Lane", propertyCity: "Example City", propertyState: "TX", propertyZip: "00000",
+      loanPurpose: "purchase", loanProduct: "conventional", loanType: "fixed", lienPosition: "first", occupancyType: "primary",
+    }, cedar);
+    assert.equal(delayedLoanResponse.status, 201);
+    const delayedId = (await delayedLoanResponse.json() as any).loan.id;
+    assert.equal((await sql`SELECT count(*)::int n FROM compliance_checks WHERE loan_id=${delayedId}`)[0].n, 0);
+    const delayedForm = new FormData();
+    delayedForm.append("file", new File([syntheticPdf()], "fictional-delayed.pdf", {type:"application/pdf"}));
+    delayedForm.append("documentType", required.document_type);
+    delayedForm.append("requestId", crypto.randomUUID());
+    failUploadQueues = true;
+    assert.equal((await request("/documents/upload/" + delayedId, delayedForm, cedar)).status, 201);
+    failUploadQueues = false;
+    const createMessage = complianceMessages.find(m => m.type === "loan.created" && m.loanId === delayedId)!;
+    assert.ok(createMessage);
+    await invoke(() => worker.queue(batch(complianceQueue, createMessage), env));
+    const [delayedCheck] = await sql`SELECT cc.result FROM compliance_checks cc JOIN required_documents rd ON rd.id=cc.required_document_id
+      WHERE cc.loan_id=${delayedId} AND rd.document_type=${required.document_type}`;
+    assert.equal(delayedCheck.result, "pass");
+    assert.ok(Number((await sql`SELECT compliance_score FROM loans WHERE id=${delayedId}`)[0].compliance_score) > 0);
+    console.log(JSON.stringify({case:"upload-before-checklist-initialization",check:"pass",scorePositive:true,uploadQueueUnavailable:true}));
     await awaitAppSessionsAtMost(0);
-    console.log("PASS: rollback, successful deletion, late queue replay, storage outage and tenant isolation on disposable PostgreSQL.");
+    console.log("PASS: deletion and upload recovery, queue replay and tenant isolation on disposable PostgreSQL.");
   } finally { await sql.end(); }
 }
 main().then(() => process.exit(0), (error) => { console.error(error); process.exit(1); });

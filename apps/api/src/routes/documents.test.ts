@@ -27,6 +27,7 @@ vi.mock("../services/compliance-engine", async (importOriginal) => {
 const state = {
   loans: [{ id: "loan-1", company_id: "company-1", property_state: "TX", loan_type: "fixed", loan_purpose: "purchase", loan_product: "conventional" }],
   documents: [] as any[],
+  receipts: [] as any[],
   timeline: [] as any[],
   failCommit: false,
 };
@@ -44,7 +45,7 @@ vi.mock("postgres", () => ({
       return state.loans.filter((loan) => loan.id === values[0] && loan.company_id === values[1]);
     }
 
-    if (query.includes("SELECT id, file_path FROM loan_documents")) {
+    if (query.includes("SELECT id FROM loan_documents WHERE loan_id")) {
       const [loanId, documentType] = values;
       return state.documents
         .filter((doc) => doc.loan_id === loanId && doc.document_type === documentType)
@@ -53,16 +54,37 @@ vi.mock("postgres", () => ({
         .map((doc) => ({ id: doc.id, file_path: doc.file_path }));
     }
 
+    if (query.includes("SELECT * FROM loan_document_uploads WHERE loan_id")) {
+      return state.receipts.filter(r => r.loan_id === values[0] && r.actor_id === values[1] && r.request_id === values[2]);
+    }
+    if (query.includes("INSERT INTO loan_document_uploads")) {
+      const [loan_id, actor_id, request_id, fingerprint, storage_key] = values;
+      const receipt = { id: `doc-${state.receipts.length + 1}`, loan_id, actor_id, request_id, fingerprint, storage_key, completed_at: null };
+      state.receipts.push(receipt);
+      return [receipt];
+    }
+    if (query.includes("SELECT * FROM loan_document_uploads WHERE id")) {
+      return state.receipts.filter(r => r.id === values[0] && r.loan_id === values[1] && r.actor_id === values[2]);
+    }
+    if (query.includes("UPDATE loan_document_uploads")) {
+      const r = state.receipts.find(r => r.id === values[1]);
+      r.completed_at = new Date().toISOString();
+      r.replaced_document_id = values[0];
+      return [];
+    }
+    if (query.includes("SELECT * FROM loan_documents WHERE id = ? AND loan_id = ?")) {
+      return state.documents.filter(doc => doc.id === values[0] && doc.loan_id === values[1]);
+    }
     if (query.includes("INSERT INTO loan_documents")) {
       const doc = {
-        id: `doc-${state.documents.length + 1}`,
-        loan_id: values[0],
-        document_type: values[1],
-        file_name: values[2],
-        file_path: values[3],
-        file_size: values[4],
-        mime_type: values[5],
-        uploaded_by: values[6],
+        id: values[0],
+        loan_id: values[1],
+        document_type: values[2],
+        file_name: values[3],
+        file_path: values[4],
+        file_size: values[5],
+        mime_type: values[6],
+        uploaded_by: values[7],
         status: "uploaded",
         is_signed: false,
         uploaded_at: new Date(Date.now() + state.documents.length).toISOString(),
@@ -111,7 +133,7 @@ vi.mock("postgres", () => ({
     };
     return Object.assign(sql, {
       begin: async (fn: (tx: typeof sql) => Promise<unknown>) => {
-        const docs = [...state.documents], timeline = [...state.timeline];
+        const docs = [...state.documents], timeline = [...state.timeline], receipts = state.receipts.map(r => ({ ...r }));
         try {
           const result = await fn(sql);
           if (state.failCommit) throw new Error("synthetic commit failure");
@@ -119,6 +141,7 @@ vi.mock("postgres", () => ({
         } catch (error) {
           state.documents = docs;
           state.timeline = timeline;
+          state.receipts = receipts;
           throw error;
         }
       },
@@ -151,10 +174,11 @@ function pdfFile(name = "Unsafe Name!.pdf", sizePadding = "") {
   return new File([`%PDF-1.4\n${sizePadding}`], name, { type: "application/pdf" });
 }
 
-async function upload(app: Hono<{ Bindings: Env }>, env: Env, token: string, file: File, documentType = "initial_disclosure") {
+async function upload(app: Hono<{ Bindings: Env }>, env: Env, token: string, file: File, documentType = "initial_disclosure", requestId?: string) {
   const fd = new FormData();
   fd.append("file", file);
   fd.append("documentType", documentType);
+  if (requestId) fd.append("requestId", requestId);
   return app.request("/api/v1/documents/upload/loan-1", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: fd }, env);
 }
 
@@ -162,6 +186,7 @@ describe("document routes", () => {
   beforeEach(() => {
     state.loans = [{ id: "loan-1", company_id: "company-1", property_state: "TX", loan_type: "fixed", loan_purpose: "purchase", loan_product: "conventional" }];
     state.documents = [];
+    state.receipts = [];
     state.timeline = [];
     state.failCommit = false;
   });
@@ -175,6 +200,24 @@ describe("document routes", () => {
     expect(body.document.file_name).toBe("Unsafe-Name-.pdf");
     expect(body.document.mime_type).toBe("application/pdf");
     expect(state.documents).toHaveLength(1);
+  });
+
+  it("replays a completed request without a second document, object or audit write", async () => {
+    const app = createApp(), env = createMockEnv(), token = await makeToken();
+    const requestId = crypto.randomUUID();
+    const put = vi.spyOn(env.DOCUMENTS, "put");
+    vi.spyOn(env.COMPLIANCE_QUEUE, "send").mockRejectedValue(new Error("synthetic queue outage"));
+    vi.spyOn(env.AUDIT_QUEUE, "send").mockRejectedValue(new Error("synthetic audit outage"));
+    const first = await upload(app, env, token, pdfFile(), "initial_disclosure", requestId);
+    expect(first.status).toBe(201);
+    const repeated = await upload(app, env, token, pdfFile(), "initial_disclosure", requestId);
+    expect(repeated.status).toBe(200);
+    expect((await repeated.json() as any).document.id).toBe((await first.json() as any).document.id);
+    expect(state.documents).toHaveLength(1);
+    expect(state.timeline).toHaveLength(1);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect((await upload(app, env, token, pdfFile("changed.pdf"), "initial_disclosure", requestId)).status).toBe(409);
+    expect(put).toHaveBeenCalledTimes(1);
   });
 
   it("invalid MIME fails", async () => {
@@ -265,7 +308,8 @@ describe("document routes", () => {
     expect(failed.status).toBe(500);
     expect(remove).not.toHaveBeenCalled();
     expect(state.documents).toHaveLength(1);
-    expect(state.timeline).toHaveLength(0);
+    expect(state.timeline).toHaveLength(1);
+    expect(state.timeline[0].values[2]).toBe("document.uploaded");
     expect(await env.DOCUMENTS.head(key)).not.toBeNull();
   });
 
@@ -278,7 +322,8 @@ describe("document routes", () => {
     const originalDelete = env.DOCUMENTS.delete.bind(env.DOCUMENTS);
     vi.spyOn(env.DOCUMENTS, "delete").mockImplementation(async (path) => {
       expect(state.documents).toHaveLength(0);
-      expect(state.timeline).toHaveLength(1);
+      expect(state.timeline).toHaveLength(2);
+      expect(state.timeline[1].query).toContain("document.deleted");
       await originalDelete(path);
     });
     const denied = await app.request("/api/v1/documents/loan-1/doc-1", { method: "DELETE", headers: { Authorization: `Bearer ${await makeToken("company_admin", "company-2")}` } }, env);
@@ -287,7 +332,7 @@ describe("document routes", () => {
     const res = await app.request("/api/v1/documents/loan-1/doc-1", { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }, env);
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ success: true, storageCleanup: "completed" });
-    expect(state.timeline).toHaveLength(2);
+    expect(state.timeline).toHaveLength(3);
     expect(await env.DOCUMENTS.head(key)).toBeNull();
   });
 
@@ -303,8 +348,8 @@ describe("document routes", () => {
     expect(await res.json()).toMatchObject({ success: true, storageCleanup: "pending" });
     expect(state.documents).toHaveLength(0);
     expect(await env.DOCUMENTS.head(key)).not.toBeNull();
-    expect(state.timeline).toHaveLength(1);
-    expect(state.timeline[0].values[1]).toMatchObject({ documentId: "doc-1", storageKey: key, storageCleanup: "pending" });
+    expect(state.timeline).toHaveLength(2);
+    expect(state.timeline[1].values[1]).toMatchObject({ documentId: "doc-1", storageKey: key, storageCleanup: "pending" });
   });
 
 });

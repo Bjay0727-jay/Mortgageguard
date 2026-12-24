@@ -3,10 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import LoanDetailPage from "./page";
 
-const mocked = vi.hoisted(() => ({ id: "loan-a", get: vi.fn(), toast: vi.fn(), params: new URLSearchParams() }));
+const mocked = vi.hoisted(() => ({ id: "loan-a", get: vi.fn(), upload: vi.fn(), canUpload: false, toast: vi.fn(), params: new URLSearchParams() }));
 vi.mock("next/navigation", () => ({ useParams: () => ({ id: mocked.id }), useSearchParams: () => mocked.params }));
-vi.mock("@/lib/api", () => ({ api: { get: mocked.get } }));
-vi.mock("@/lib/capabilities", () => ({ useCapabilities: () => ({ can: (cap: string) => cap === "generateEvidencePackets" }) }));
+vi.mock("@/lib/api", () => ({ api: { get: mocked.get, upload: mocked.upload } }));
+vi.mock("@/lib/capabilities", () => ({ useCapabilities: () => ({ can: (cap: string) => cap === "generateEvidencePackets" || (mocked.canUpload && cap === "uploadLoanDocument") }) }));
 vi.mock("@/components/ui", async (load) => ({ ...await load<object>(), useToast: () => ({ toast: mocked.toast }) }));
 
 const loan = (id: string) => ({
@@ -47,5 +47,58 @@ describe("Loan Detail audit entry point", () => {
     expect(await screen.findByRole("heading", { name: "LOAN-B" })).toBeVisible();
     expect(within(screen.getByRole("region", { name: "Recorded activity" })).getByText("No recorded events.")).toBeVisible();
     expect(screen.queryByText("1 recorded event returned.")).not.toBeInTheDocument();
+  });
+});
+
+describe("Loan document upload recovery", () => {
+  it("reuses the intent after an uncertain save and retries only reads after a confirmed save", async () => {
+    mocked.id = "loan-a";
+    mocked.params = new URLSearchParams("tab=checklist");
+    mocked.canUpload = true;
+    let saved = false, readFailure = true;
+    mocked.upload.mockReset();
+    mocked.upload.mockRejectedValueOnce(Error("response lost")).mockImplementationOnce(async () => {
+      saved = true;
+      return { document: { id: "saved-doc" } };
+    });
+    mocked.get.mockImplementation(async (path: string) => {
+      if (path.endsWith("/checklist")) {
+        if (saved && readFailure) throw Error("read offline");
+        return { checklist: [{ documentType: "initial_disclosure", displayName: "Initial disclosure",
+          isMandatory: true, weight: 3, source: "federal", pipelineStage: "processing",
+          uploaded: saved, documentId: saved ? "saved-doc" : null, fileName: saved ? "example.pdf" : null,
+          status: saved ? "uploaded" : null, uploadStatus: saved ? "uploaded" : null, isSigned: false }] };
+      }
+      if (path.endsWith("/timeline")) return { events: [] };
+      if (path.endsWith("/integrity")) return { integrity: null };
+      if (path.endsWith("/tasks")) return { tasks: [] };
+      if (path.endsWith("/notes")) return { notes: [] };
+      return { loan: loan("loan-a") };
+    });
+    try {
+      const user = userEvent.setup();
+      render(<LoanDetailPage />);
+      await user.click((await screen.findAllByRole("button", { name: "Upload", exact: true }))[0]);
+      const dialog = screen.getByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("Select file"), new File(["%PDF-1.4"], "example.pdf", { type: "application/pdf" }));
+      await user.click(within(dialog).getByRole("button", { name: "Upload document", exact: true }));
+      expect(await within(dialog).findByText("response lost")).toBeVisible();
+      await user.click(within(dialog).getByRole("button", { name: "Upload document", exact: true }));
+      expect(await screen.findByText("Initial disclosure saved.")).toBeVisible();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(mocked.upload).toHaveBeenCalledTimes(2);
+      const first = mocked.upload.mock.calls[0][1] as FormData;
+      const second = mocked.upload.mock.calls[1][1] as FormData;
+      expect(first.get("requestId")).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(second.get("requestId")).toBe(first.get("requestId"));
+      readFailure = false;
+      await user.click(await screen.findByRole("button", { name: "Retry refresh" }));
+      expect((await screen.findAllByText("Recorded"))[0]).toBeVisible();
+      expect(mocked.upload).toHaveBeenCalledTimes(2);
+      expect(screen.queryByText("Initial disclosure saved.")).not.toBeInTheDocument();
+    } finally {
+      mocked.params = new URLSearchParams();
+      mocked.canUpload = false;
+    }
   });
 });

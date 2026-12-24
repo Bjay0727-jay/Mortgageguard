@@ -116,6 +116,55 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
     assert.deepEqual(await readFile((await originalFile.path())!), fixture.document.bytes);
     console.log("PASS: the original PDF downloaded through the browser with the exact loan, document ID and bytes.");
 
+    // A real Worker save followed by an interrupted response, then a failed
+    // checklist read: retry the same write once, then retry only the read.
+    await page.getByRole("tab", { name: /^Checklist\b/ }).click();
+    const uploadPath = api + "/api/v1/documents/upload/" + fixture.loanId;
+    const checklistPath = api + "/api/v1/loans/" + fixture.loanId + "/checklist";
+    const savedIds: string[] = [];
+    let failChecklistRead = false;
+    await page.route(checklistPath, async (route) => {
+      if (!failChecklistRead || route.request().method() !== "GET") return route.continue();
+      await route.fulfill({ status: 503, headers: { "access-control-allow-origin": web, "content-type": "application/json" },
+        body: '{"error":"Synthetic checklist refresh unavailable"}' });
+    });
+    await page.route(uploadPath, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const result = await route.fetch();
+      assert.ok(result.ok());
+      const { document } = await result.json();
+      savedIds.push(document.id);
+      if (savedIds.length === 1) {
+        await route.fulfill({ response: result, status: 503, body: '{"error":"Synthetic lost save response"}' });
+      } else {
+        failChecklistRead = true;
+        await route.fulfill({ response: result });
+      }
+    });
+    await page.getByRole("button", { name: "Upload", exact: true }).first().click();
+    const uploadDialog = page.getByRole("dialog");
+    await uploadDialog.getByLabel("Select file").setInputFiles({
+      name: "synthetic-upload-recovery.pdf", mimeType: "application/pdf", buffer: fixture.document.bytes,
+    });
+    await uploadDialog.getByRole("button", { name: "Upload document", exact: true }).click();
+    await uploadDialog.getByText("Synthetic lost save response", { exact: true }).waitFor();
+    await uploadDialog.getByRole("button", { name: "Upload document", exact: true }).click();
+    await page.getByText("Loan details could not be refreshed. Retry without uploading again.").waitFor();
+    assert.equal(savedIds.length, 2);
+    assert.equal(savedIds[0], savedIds[1]);
+    await uploadDialog.waitFor({ state: "hidden" });
+    failChecklistRead = false;
+    await page.getByRole("button", { name: "Retry refresh", exact: true }).click();
+    await page.getByText("Loan details could not be refreshed. Retry without uploading again.").waitFor({ state: "hidden" });
+    assert.equal(savedIds.length, 2);
+    await page.unroute(uploadPath); await page.unroute(checklistPath);
+    await page.getByRole("tab", { name: /^Documents\b/ }).click();
+    const newDocument = page.locator(`[data-document-id="${savedIds[0]}"]`);
+    const [newFile] = await Promise.all([page.waitForEvent("download"), newDocument.getByRole("button", { name: "Download", exact: true }).click()]);
+    assert.equal(newFile.suggestedFilename(), "synthetic-upload-recovery.pdf");
+    assert.deepEqual(await readFile((await newFile.path())!), fixture.document.bytes);
+    console.log("PASS: browser lost response replay retained one document ID; confirmed save refresh retried without POST; exact PDF retrieved.");
+
     await page.getByRole("tab", { name: "Overview", exact: true }).click();
     await page.getByRole("link", { name: "Open loan evidence packet setup" }).click();
     await page.getByRole("heading", { name: "Evidence Packets", exact: true }).waitFor();
