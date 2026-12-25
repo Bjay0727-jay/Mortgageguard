@@ -17,7 +17,7 @@ import {
   type LoanPacketChecklistItem,
 } from "../lib/evidence-packets";
 import { renderEvidencePacketHtml, renderEvidencePacketJson } from "../lib/evidence-packet-renderer";
-import { tryCreateOutboxEvent } from "../lib/outbox";
+import { createOutboxEvent } from "../lib/outbox";
 
 export const evidencePacketRoutes = new Hono<{ Bindings: Env }>();
 
@@ -36,9 +36,9 @@ function audit(c: any, user: any, partial: Record<string, unknown>) {
   });
 }
 
-function packetMeta(c: any, user: any, scope: Record<string, unknown>, company: any): PacketMeta {
+function packetMeta(c: any, user: any, scope: Record<string, unknown>, company: any, packetId: string): PacketMeta {
   return {
-    packetId: crypto.randomUUID(),
+    packetId,
     generatedAt: new Date().toISOString(),
     generatedBy: { id: user.userId, name: company?.primary_contact ?? null, email: user.email ?? null },
     company: {
@@ -52,31 +52,79 @@ function packetMeta(c: any, user: any, scope: Record<string, unknown>, company: 
   };
 }
 
-// Persist a generated packet to R2 (JSON + HTML) + the evidence_packets row.
-async function persistPacket(c: any, user: any, sql: any, payload: EvidencePacketPayload, packetType: string): Promise<Record<string, unknown>> {
-  const base = `exports/${sanitizePathSegment(user.companyId)}/evidence-packets/${sanitizePathSegment(packetType)}/${payload.packetId}`;
-  const r2KeyJson = `${base}.json`;
-  const r2KeyHtml = `${base}.html`;
-  await c.env.EXPORTS.put(r2KeyJson, renderEvidencePacketJson(payload), { httpMetadata: { contentType: "application/json" } });
-  await c.env.EXPORTS.put(r2KeyHtml, renderEvidencePacketHtml(payload), { httpMetadata: { contentType: "text/html" } });
-
-  const [row] = await sql`
-    INSERT INTO evidence_packets (id, company_id, packet_key, packet_type, title, status, scope, r2_key_json, r2_key_html, generated_by, row_count, warning_count, blocker_count, hash, metadata)
-    VALUES (${payload.packetId}::uuid, ${user.companyId}, ${payload.packetKey}, ${packetType}, ${payload.title}, 'generated', ${sql.json(payload.scope)}, ${r2KeyJson}, ${r2KeyHtml}, ${user.userId}::uuid, ${payload.summary.totalItems}, ${payload.summary.warningCount}, ${payload.summary.blockerCount}, ${payload.hash ?? null}, ${sql.json({ summaryStatus: payload.summary.status })})
-    RETURNING id, packet_key, packet_type, title, status, generated_at, warning_count, blocker_count`;
-  await audit(c, user, { type: "evidence_packet.generated", entityId: payload.packetId, action: "generate_evidence_packet", details: { packetKey: payload.packetKey, packetType, scope: payload.scope, hash: payload.hash, rowCount: payload.summary.totalItems, warningCount: payload.summary.warningCount, blockerCount: payload.summary.blockerCount, r2Key: r2KeyJson } });
-  await tryCreateOutboxEvent(sql, { companyId: user.companyId, eventType: "evidence_packet.generated", aggregateType: "evidence_packet", aggregateId: payload.packetId, idempotencyKey: `packet:${payload.packetId}:generated`, payload: { packetKey: payload.packetKey, packetType, hash: payload.hash, summaryStatus: payload.summary.status, actorUserId: user.userId } });
-  return { ...row, formats: ["json", "html"] };
-}
-
-// On a generation failure, record a failed packet row so the history is honest.
-async function recordFailure(c: any, user: any, sql: any, packetKey: string, packetType: string, scope: Record<string, unknown>, message: string) {
+// Reserve one durable row before writing either artifact. The row ID determines
+// both private keys, so an uncertain commit never requires deleting unknown data.
+class PacketConflict extends Error {}
+async function generatePacket(c: any, user: any, sql: any, requestId: string | undefined,
+  packetKey: string, packetType: string, scope: Record<string, unknown>,
+  build: (tx: any, packetId: string) => Promise<EvidencePacketPayload>) {
+  const intent = requestId ?? crypto.randomUUID();
+  let packetId: string | undefined;
   try {
-    const id = crypto.randomUUID();
-    await sql`INSERT INTO evidence_packets (id, company_id, packet_key, packet_type, title, status, scope, generated_by, metadata)
-      VALUES (${id}::uuid, ${user.companyId}, ${packetKey}, ${packetType}, ${`Failed ${packetType} packet`}, 'failed', ${sql.json(scope)}, ${user.userId}::uuid, ${sql.json({ error: message })})`;
-    await audit(c, user, { type: "evidence_packet.failed", entityId: id, action: "generate_evidence_packet", details: { packetKey, packetType, error: message } });
-  } catch { /* best effort */ }
+    await sql`INSERT INTO evidence_packets (company_id, generated_by, request_id, packet_key, packet_type, title, status, scope)
+      VALUES (${user.companyId}, ${user.userId}::uuid, ${intent}::uuid, ${packetKey}, ${packetType}, ${`Generating ${packetType} packet`}, 'generating', ${sql.json(scope)})
+      ON CONFLICT (company_id, generated_by, request_id) DO NOTHING`;
+    const outcome = await sql.begin(async (tx: any) => {
+      const [attempt] = await tx`SELECT id, packet_key, packet_type, title, status, scope, generated_at, warning_count, blocker_count, r2_key_json, r2_key_html,
+        (scope = ${tx.json(scope)}::jsonb AND packet_type = ${packetType}) AS matches
+        FROM evidence_packets WHERE company_id = ${user.companyId} AND generated_by = ${user.userId}::uuid AND request_id = ${intent}::uuid FOR UPDATE`;
+      if (!attempt || !attempt.matches || attempt.status === "deleted") throw new PacketConflict("Use a new request for a different or deleted packet");
+      packetId = attempt.id;
+      if (attempt.status === "generated") {
+        const saved = await c.env.EXPORTS.get(attempt.r2_key_json);
+        if (!saved) throw new Error("Saved packet unavailable");
+        const packet = JSON.parse(await new Response(saved.body).text()) as EvidencePacketPayload;
+        const html = await c.env.EXPORTS.get(attempt.r2_key_html);
+        if (!html) throw new Error("Saved packet unavailable");
+        await html.body?.cancel?.();
+        const { scope: _scope, matches: _matches, r2_key_json: _key, r2_key_html: _htmlKey, ...record } = attempt;
+        return { packet, record: { ...record, formats: ["json", "html"] }, replayed: true };
+      }
+      const payload = await build(tx, attempt.id);
+      const base = `exports/${sanitizePathSegment(user.companyId)}/evidence-packets/${sanitizePathSegment(packetType)}/${attempt.id}`;
+      const r2KeyJson = `${base}.json`, r2KeyHtml = `${base}.html`;
+      try {
+        await c.env.EXPORTS.put(r2KeyJson, renderEvidencePacketJson(payload), { httpMetadata: { contentType: "application/json" } });
+        await c.env.EXPORTS.put(r2KeyHtml, renderEvidencePacketHtml(payload), { httpMetadata: { contentType: "text/html" } });
+      } catch (error) {
+        // Here commit has not been attempted and the row is still locked.
+        // If cleanup fails, the reserved ID still identifies both private keys.
+        await Promise.allSettled([r2KeyJson, r2KeyHtml].map(async key => c.env.EXPORTS.delete(key)));
+        throw error;
+      }
+      const [record] = await tx`UPDATE evidence_packets SET title = ${payload.title}, status = 'generated',
+        r2_key_json = ${r2KeyJson}, r2_key_html = ${r2KeyHtml}, generated_at = ${payload.generatedAt},
+        row_count = ${payload.summary.totalItems}, warning_count = ${payload.summary.warningCount}, blocker_count = ${payload.summary.blockerCount},
+        hash = ${payload.hash ?? null}, metadata = ${tx.json({ summaryStatus: payload.summary.status })}, updated_at = NOW()
+        WHERE id = ${attempt.id}::uuid AND company_id = ${user.companyId}
+        RETURNING id, packet_key, packet_type, title, status, generated_at, warning_count, blocker_count`;
+      if (!record) throw new Error("Could not complete packet reservation");
+      const receipt = await createOutboxEvent(tx, { companyId: user.companyId, eventType: "evidence_packet.generated", aggregateType: "evidence_packet",
+        aggregateId: attempt.id, idempotencyKey: `packet:${attempt.id}:generated`, payload: { packetKey, packetType, hash: payload.hash, summaryStatus: payload.summary.status, actorUserId: user.userId } });
+      if (!receipt) throw new Error("Could not record packet generation");
+      return { packet: payload, record: { ...record, formats: ["json", "html"] }, replayed: false };
+    });
+    // Packet row and outbox receipt are committed. Transport failures must
+    // never turn a committed generation into a failed generation.
+    if (!outcome.replayed) {
+      try { await audit(c, user, { type: "evidence_packet.generated", entityId: outcome.packet.packetId, action: "generate_evidence_packet",
+        details: { packetKey, packetType, scope, hash: outcome.packet.hash, rowCount: outcome.packet.summary.totalItems,
+          warningCount: outcome.packet.summary.warningCount, blockerCount: outcome.packet.summary.blockerCount } }); } catch { /* durable outbox retained */ }
+    }
+    return c.json({ packet: outcome.packet, record: outcome.record }, 201);
+  } catch (error) {
+    if (error instanceof PacketConflict) return c.json({ error: error.message }, 409);
+    // A commit response can be lost. Only mark an uncompleted reserved row,
+    // never write a contradictory failure or remove a committed artifact.
+    if (packetId) {
+      try {
+        const [failed] = await sql`UPDATE evidence_packets SET status = 'failed', title = ${`Failed ${packetType} packet`}, updated_at = NOW()
+          WHERE id = ${packetId}::uuid AND company_id = ${user.companyId} AND status IN ('generating', 'failed') RETURNING id`;
+        if (failed) await audit(c, user, { type: "evidence_packet.failed", entityId: packetId, action: "generate_evidence_packet", details: { packetKey, packetType } });
+      } catch { /* durable reservation remains recoverable */ }
+    }
+    return c.json({ error: "Packet generation could not be confirmed. Retry the same request." }, 500);
+  }
 }
 
 async function companyRow(sql: any, companyId: string) {
@@ -104,12 +152,13 @@ evidencePacketRoutes.get("/:id", requireCapability("viewEvidencePackets"), async
   const sql = db(c.env);
   const [packet] = await sql`SELECT * FROM evidence_packets WHERE id = ${c.req.param("id")} AND company_id = ${user.companyId} AND status <> 'deleted'`;
   if (!packet) return c.json({ error: "Packet not found" }, 404);
-  return c.json({ packet });
+  const { request_id: _requestId, ...publicPacket } = packet;
+  return c.json({ packet: publicPacket });
 });
 
 // ─── Generate: loan evidence packet ───
 evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePackets"),
-  zValidator("json", z.object({ includeDocuments: z.boolean().optional(), includeAuditTrail: z.boolean().optional(), includeRegulatorySources: z.boolean().optional() }).optional()),
+  zValidator("json", z.object({ requestId: z.string().uuid().optional(), includeDocuments: z.boolean().optional(), includeAuditTrail: z.boolean().optional(), includeRegulatorySources: z.boolean().optional() }).optional()),
   async (c) => {
     const user = c.get("user");
     const sql = db(c.env);
@@ -120,7 +169,7 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
     const [loan] = await sql`SELECT l.*, u.name AS originator_name FROM loans l LEFT JOIN users u ON u.id = l.originator_id WHERE l.id = ${loanId} AND l.company_id = ${user.companyId} AND l.is_deleted = false`;
     if (!loan) return c.json({ error: "Loan not found" }, 404);
 
-    try {
+    return generatePacket(c, user, sql, body.requestId, "loan_evidence_packet", "loan", scope, async (sql, packetId) => {
       const company = await companyRow(sql, user.companyId);
       const [ruleCount] = await sql`SELECT COUNT(*)::int AS n FROM state_rules WHERE state_code = ${(loan.property_state || "TX")} AND is_active = true`;
       const rulesLoaded = Number(ruleCount?.n ?? 0) > 0;
@@ -176,7 +225,7 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
       }
 
       const payload = buildLoanEvidencePacket({
-        meta: packetMeta(c, user, scope, company),
+        meta: packetMeta(c, user, scope, company, packetId),
         loan: {
           id: loan.id, loanNumber: loan.loan_number, applicantName: `${loan.borrower_last_name ?? ""}, ${loan.borrower_first_name ?? ""}`.replace(/^, |, $/g, ""),
           propertyAddress: loan.property_address, propertyState: loan.property_state, loanPurpose: loan.loan_purpose, texasCashout: loan.texas_cashout_type,
@@ -196,24 +245,20 @@ evidencePacketRoutes.post("/loan/:loanId", requireCapability("generateEvidencePa
         expectedChecklistSize: Number(loan.docs_required ?? 0),
       });
 
-      const record = await persistPacket(c, user, sql, payload, "loan");
-      return c.json({ packet: payload, record }, 201);
-    } catch (e: any) {
-      await recordFailure(c, user, sql, "loan_evidence_packet", "loan", scope, e?.message || "generation failed");
-      return c.json({ error: "Packet generation failed" }, 500);
-    }
+      return payload;
+    });
   });
 
 // ─── Generate: program evidence packet ───
 evidencePacketRoutes.post("/programs", requireCapability("generateEvidencePackets"),
-  zValidator("json", z.object({ includeRecommendedPrograms: z.boolean().optional(), includeEvidence: z.boolean().optional(), includeRegulatorySources: z.boolean().optional(), includeSourceVerification: z.boolean().optional() }).optional()),
+  zValidator("json", z.object({ requestId: z.string().uuid().optional(), includeRecommendedPrograms: z.boolean().optional(), includeEvidence: z.boolean().optional(), includeRegulatorySources: z.boolean().optional(), includeSourceVerification: z.boolean().optional() }).optional()),
   async (c) => {
     const user = c.get("user");
     const sql = db(c.env);
     const body = c.req.valid("json") ?? {};
     const scope = { includeRecommendedPrograms: !!body.includeRecommendedPrograms, includeEvidence: body.includeEvidence !== false, includeRegulatorySources: body.includeRegulatorySources !== false, includeSourceVerification: body.includeSourceVerification !== false };
 
-    try {
+    return generatePacket(c, user, sql, body.requestId, "program_evidence_packet", "programs", scope, async (sql, packetId) => {
       const company = await companyRow(sql, user.companyId);
       const programRows = await sql`SELECT program_key AS "programKey", program_name AS "name", status, owner, is_required AS "isRequired", applicable, file_path AS "filePath", version AS "documentVersion", document_status AS "documentStatus", last_reviewed_at AS "lastReviewedAt", next_review_due AS "nextReviewDueAt" FROM compliance_programs WHERE company_id = ${user.companyId} ORDER BY is_required DESC, program_name`;
 
@@ -234,24 +279,20 @@ evidencePacketRoutes.post("/programs", requireCapability("generateEvidencePacket
       }));
 
       const payload = buildProgramEvidencePacket({
-        meta: packetMeta(c, user, scope, company),
+        meta: packetMeta(c, user, scope, company, packetId),
         programs,
         includeRecommendedPrograms: scope.includeRecommendedPrograms,
         includeRegulatorySources: scope.includeRegulatorySources,
         includeSourceVerification: scope.includeSourceVerification,
         auditTrail: [],
       });
-      const record = await persistPacket(c, user, sql, payload, "programs");
-      return c.json({ packet: payload, record }, 201);
-    } catch (e: any) {
-      await recordFailure(c, user, sql, "program_evidence_packet", "programs", scope, e?.message || "generation failed");
-      return c.json({ error: "Packet generation failed" }, 500);
-    }
+      return payload;
+    });
   });
 
 // ─── Generate: reporting evidence packet ───
 evidencePacketRoutes.post("/reporting", requireCapability("generateEvidencePackets"),
-  zValidator("json", z.object({ jurisdiction: z.string().optional(), periodStart: z.string().optional(), periodEnd: z.string().optional(), includeReceipts: z.boolean().optional(), includeTransactionLogExports: z.boolean().optional() }).optional()),
+  zValidator("json", z.object({ requestId: z.string().uuid().optional(), jurisdiction: z.string().optional(), periodStart: z.string().optional(), periodEnd: z.string().optional(), includeReceipts: z.boolean().optional(), includeTransactionLogExports: z.boolean().optional() }).optional()),
   async (c) => {
     const user = c.get("user");
     const sql = db(c.env);
@@ -259,7 +300,7 @@ evidencePacketRoutes.post("/reporting", requireCapability("generateEvidencePacke
     const jurisdiction = (body.jurisdiction || "TX").toUpperCase();
     const scope = { jurisdiction, periodStart: body.periodStart ?? null, periodEnd: body.periodEnd ?? null, includeReceipts: body.includeReceipts !== false, includeTransactionLogExports: body.includeTransactionLogExports !== false };
 
-    try {
+    return generatePacket(c, user, sql, body.requestId, "reporting_evidence_packet", "reporting", scope, async (sql, packetId) => {
       const company = await companyRow(sql, user.companyId);
       const now = new Date();
       const deadlineRows = await sql`SELECT * FROM reporting_deadlines WHERE company_id = ${user.companyId} ORDER BY due_date`;
@@ -272,7 +313,7 @@ evidencePacketRoutes.post("/reporting", requireCapability("generateEvidencePacke
       const [txGaps] = await sql`SELECT COUNT(*)::int AS n FROM loans WHERE company_id = ${user.companyId} AND is_deleted = false AND property_state = ${jurisdiction} AND transaction_log_status IN ('missing_fields','overdue')`;
 
       const payload = buildReportingEvidencePacket({
-        meta: packetMeta(c, user, scope, company),
+        meta: packetMeta(c, user, scope, company, packetId),
         deadlines,
         exports: exports as any[],
         txLogSummary: { rowCount: Number(txTotal?.n ?? 0), missingFieldLoans: Number(txGaps?.n ?? 0) },
@@ -280,17 +321,13 @@ evidencePacketRoutes.post("/reporting", requireCapability("generateEvidencePacke
         includeTransactionLogExports: scope.includeTransactionLogExports,
         auditTrail: [],
       });
-      const record = await persistPacket(c, user, sql, payload, "reporting");
-      return c.json({ packet: payload, record }, 201);
-    } catch (e: any) {
-      await recordFailure(c, user, sql, "reporting_evidence_packet", "reporting", scope, e?.message || "generation failed");
-      return c.json({ error: "Packet generation failed" }, 500);
-    }
+      return payload;
+    });
   });
 
 // ─── Generate: full examination readiness packet ───
 evidencePacketRoutes.post("/examination", requireCapability("generateEvidencePackets"),
-  zValidator("json", z.object({ jurisdiction: z.string().optional(), periodStart: z.string().optional(), periodEnd: z.string().optional(), includeLoans: z.boolean().optional(), loanIds: z.array(z.string()).optional(), includePrograms: z.boolean().optional(), includeReports: z.boolean().optional(), includeAuditTrail: z.boolean().optional(), includeRegulatorySources: z.boolean().optional() }).optional()),
+  zValidator("json", z.object({ requestId: z.string().uuid().optional(), jurisdiction: z.string().optional(), periodStart: z.string().optional(), periodEnd: z.string().optional(), includeLoans: z.boolean().optional(), loanIds: z.array(z.string()).optional(), includePrograms: z.boolean().optional(), includeReports: z.boolean().optional(), includeAuditTrail: z.boolean().optional(), includeRegulatorySources: z.boolean().optional() }).optional()),
   async (c) => {
     const user = c.get("user");
     const sql = db(c.env);
@@ -298,7 +335,7 @@ evidencePacketRoutes.post("/examination", requireCapability("generateEvidencePac
     const jurisdiction = (body.jurisdiction || "TX").toUpperCase();
     const scope = { jurisdiction, periodStart: body.periodStart ?? null, periodEnd: body.periodEnd ?? null, includeLoans: body.includeLoans !== false, loanIds: body.loanIds ?? null, includePrograms: body.includePrograms !== false, includeReports: body.includeReports !== false, includeAuditTrail: body.includeAuditTrail !== false, includeRegulatorySources: body.includeRegulatorySources !== false };
 
-    try {
+    return generatePacket(c, user, sql, body.requestId, "examination_readiness_packet", "examination", scope, async (sql, packetId) => {
       const company = await companyRow(sql, user.companyId);
       const [ruleCount] = await sql`SELECT COUNT(*)::int AS n FROM state_rules WHERE state_code = ${jurisdiction} AND is_active = true`;
       const rulesLoaded = Number(ruleCount?.n ?? 0) > 0;
@@ -333,7 +370,7 @@ evidencePacketRoutes.post("/examination", requireCapability("generateEvidencePac
       const loanSummaries = (loanRows as any[]).map((l) => ({ loanId: l.id, loanNumber: l.loanNumber, complianceScore: l.complianceScore, status: l.status, blockers: Number(l.docsRequired ?? 0) > Number(l.docsComplete ?? 0) ? 1 : 0, warnings: 0 }));
 
       const payload = buildExaminationReadinessPacket({
-        meta: packetMeta(c, user, scope, company),
+        meta: packetMeta(c, user, scope, company, packetId),
         setup: { coreSetupComplete: profileComplete && rulesLoaded && programs.requiredNeedsWork === 0, profileComplete, rulesLoaded, licensedStates: company?.license_states ?? [], warnings: [] },
         programs,
         sourceVerification: { total: 0, verified: 0, due: 0 },
@@ -343,12 +380,8 @@ evidencePacketRoutes.post("/examination", requireCapability("generateEvidencePac
         loanSummaries,
         auditSummary: [],
       });
-      const record = await persistPacket(c, user, sql, payload, "examination");
-      return c.json({ packet: payload, record }, 201);
-    } catch (e: any) {
-      await recordFailure(c, user, sql, "examination_readiness_packet", "examination", scope, e?.message || "generation failed");
-      return c.json({ error: "Packet generation failed" }, 500);
-    }
+      return payload;
+    });
   });
 
 // ─── Download a packet (JSON or HTML), company-scoped + audited ───
@@ -357,7 +390,7 @@ evidencePacketRoutes.get("/:id/download", requireCapability("downloadEvidencePac
   const sql = db(c.env);
   const format = (c.req.query("format") || "json").toLowerCase();
   const [packet] = await sql`SELECT id, packet_type, status, r2_key_json, r2_key_html FROM evidence_packets WHERE id = ${c.req.param("id")} AND company_id = ${user.companyId}`;
-  if (!packet || packet.status === "deleted") return c.json({ error: "Packet not found" }, 404);
+  if (!packet || packet.status !== "generated") return c.json({ error: "Packet not found" }, 404);
 
   const key = format === "html" ? packet.r2_key_html : packet.r2_key_json;
   if (!key) return c.json({ error: "Format not available" }, 404);

@@ -557,6 +557,7 @@ export const reportFilingEvents = pgTable("report_filing_events", {
 export const evidencePackets = pgTable("evidence_packets", {
   id: uuid("id").primaryKey().defaultRandom(),
   companyId: uuid("company_id").notNull().references(() => companies.id),
+  requestId: uuid("request_id"),
   packetKey: text("packet_key").notNull(),
   packetType: text("packet_type").notNull(),
   title: text("title").notNull(),
@@ -576,6 +577,7 @@ export const evidencePackets = pgTable("evidence_packets", {
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 }, (t) => [
+  uniqueIndex("idx_evidence_packets_request").on(t.companyId, t.generatedBy, t.requestId),
   index("evidence_packets_company_idx").on(t.companyId),
   index("evidence_packets_type_idx").on(t.companyId, t.packetType),
 ]);

@@ -114,3 +114,22 @@ describe("Evidence packet loan selection", () => {
     expect(screen.queryByRole("option", { name: "OLD-101 — Fixture, Old" })).not.toBeInTheDocument();
   });
 });
+
+it("retries an ambiguous generation with the same intent and creates a new intent only after confirmation", async () => {
+  const packet = { record: { id: "packet-1", status: "generated", title: "Synthetic" }, packet: { title: "Synthetic", summary: { status: "critical", blockerCount: 2, warningCount: 0 } } };
+  mocks.post.mockRejectedValueOnce(new Error("Reply lost")).mockResolvedValue(packet);
+  render(<EvidencePacketsPage />);
+  await screen.findByRole("option", { name: "OLD-101 — Fixture, Old" });
+  fireEvent.click(generate());
+  const retry = await screen.findByRole("button", { name: "Retry same packet" });
+  expect(loanSelector()).toBeDisabled();
+  const first = mocks.post.mock.calls[0];
+  expect(first[1].requestId).toMatch(/^[0-9a-f-]{36}$/);
+  fireEvent.click(retry);
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+  expect(mocks.post.mock.calls[1]).toEqual(first);
+  await screen.findByText("Last confirmed packet");
+  fireEvent.click(generate());
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(3));
+  expect(mocks.post.mock.calls[2][1].requestId).not.toBe(first[1].requestId);
+});
