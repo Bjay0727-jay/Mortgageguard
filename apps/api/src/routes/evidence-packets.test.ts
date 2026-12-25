@@ -53,18 +53,33 @@ function makeSql() {
     if (q.includes("FROM report_exports")) return [];
     if (q.includes("FROM loans WHERE company_id")) return [{ n: 0 }];
 
-    // INSERT failed packet
-    if (q.includes("INSERT INTO evidence_packets") && q.includes("'failed'")) {
-      state.failedInserts.push(values);
+    // Reservation represents one durable request, including retries.
+    if (q.includes("INSERT INTO evidence_packets")) {
+      const [company_id, generated_by, request_id, packet_key, packet_type, title, scope] = values;
+      if (!state.packets.some(p => p.company_id === company_id && p.generated_by === generated_by && p.request_id === request_id))
+        state.packets.push({ id: crypto.randomUUID(), company_id, generated_by, request_id, packet_key, packet_type, title, scope, status: "generating" });
       return [];
     }
-    // INSERT generated packet
-    if (q.includes("INSERT INTO evidence_packets")) {
-      const [id, company_id, packet_key, packet_type, title, , r2_key_json, r2_key_html] = values;
-      const row = { id, company_id, packet_key, packet_type, title, status: "generated", generated_at: "2026-06-26T00:00:00Z", generated_by: "u", warning_count: 0, blocker_count: 0, hash: "h", r2_key_json, r2_key_html };
-      state.packets.push(row);
-      return [{ id, packet_key, packet_type, title, status: "generated", generated_at: row.generated_at, warning_count: 0, blocker_count: 0 }];
+    if (q.includes("FOR UPDATE") && q.includes("FROM evidence_packets")) {
+      const [scope, packetType, companyId, actor, requestId] = values;
+      return state.packets.filter(p => p.company_id === companyId && p.generated_by === actor && p.request_id === requestId)
+        .map(p => ({ ...p, matches: JSON.stringify(p.scope) === JSON.stringify(scope) && p.packet_type === packetType }));
     }
+    if (q.includes("UPDATE evidence_packets SET title")) {
+      const [title, r2_key_json, r2_key_html, generated_at, row_count, warning_count, blocker_count, hash, metadata, id, companyId] = values;
+      const row = state.packets.find(p => p.id === id && p.company_id === companyId);
+      Object.assign(row, { title, r2_key_json, r2_key_html, generated_at, row_count, warning_count, blocker_count, hash, metadata, status: "generated" });
+      return [{ id, packet_key: row.packet_key, packet_type: row.packet_type, title, status: row.status, generated_at, warning_count, blocker_count }];
+    }
+    if (q.includes("UPDATE evidence_packets SET status = 'failed'")) {
+      const [title, id, companyId] = values;
+      const row = state.packets.find(p => p.id === id && p.company_id === companyId && ["generating","failed"].includes(p.status));
+      if (!row) return [];
+      Object.assign(row, { title, status: "failed" });
+      state.failedInserts.push(values);
+      return [{ id }];
+    }
+    if (q.includes("INSERT INTO event_outbox")) return [{ id: "outbox-receipt" }];
     // List
     if (q.includes("FROM evidence_packets WHERE company_id = ? AND status <> 'deleted'")) {
       const companyId = values[0];
@@ -91,6 +106,7 @@ function makeSql() {
     return [];
   };
   (fn as any).json = (x: any) => x;
+  (fn as any).begin = async (cb: any) => cb(fn);
   return fn;
 }
 
@@ -280,4 +296,39 @@ it("honors the loan packet regulatory sources switch in downloaded JSON and HTML
       }
     }
   }
+});
+
+it("recovers the same reserved packet after partial storage failure and after an ambiguous response", async () => {
+  const env = createStreamingExportEnv();
+  const a = app();
+  const requestId = crypto.randomUUID();
+  const headers = await json("company_admin");
+  const send = (body: object) => a.request("/api/v1/evidence-packets/loan/loan-1", { method: "POST", headers, body: JSON.stringify(body) }, env);
+  const put = env.EXPORTS.put.bind(env.EXPORTS);
+  const fail = vi.spyOn(env.EXPORTS, "put").mockImplementation(async (...args: any[]) => {
+    if (String(args[0]).endsWith(".html")) throw new Error("HTML write failed");
+    return (put as any)(...args);
+  });
+  expect((await send({ requestId })).status).toBe(500);
+  expect(await listKeys(env)).toEqual([]);
+  expect(state.packets).toHaveLength(1);
+  const id = state.packets[0].id;
+  expect(state.packets[0].status).toBe("failed");
+  fail.mockRestore();
+  vi.spyOn(env.AUDIT_QUEUE, "send").mockRejectedValueOnce(new Error("Audit queue unavailable"));
+  const generated = await send({ requestId });
+  expect(generated.status).toBe(201);
+  const first = await generated.json() as any;
+  expect(first.record.id).toBe(id);
+  expect(state.packets).toHaveLength(1);
+  const keys = await listKeys(env);
+  expect(keys).toHaveLength(2);
+  const replay = await send({ requestId });
+  expect(replay.status).toBe(201);
+  expect((await replay.json() as any).packet).toEqual(first.packet);
+  expect(await listKeys(env)).toEqual(keys);
+  expect((await send({ requestId, includeDocuments: false })).status).toBe(409);
+  expect(state.packets).toHaveLength(1);
+  expect((await send({ requestId: crypto.randomUUID() })).status).toBe(201);
+  expect(state.packets).toHaveLength(2);
 });

@@ -82,12 +82,14 @@ async function main() {
     };
     let failStorageDelete = false;
     let failUploadQueues = false;
+    let failPacketHtml = false;
+    let failPacketAudit = false;
     const bucket = (kind: string) => {
       const objects = new Map<string, BodyInit>();
       return {
         objects,
         get: async (key: string) => objects.has(key) ? { body: objects.get(key) } : null,
-        put: async (key: string, value: BodyInit) => { objects.set(key, value); },
+        put: async (key: string, value: BodyInit) => { if (kind === "exports" && failPacketHtml && key.endsWith(".html")) throw Error("synthetic HTML outage"); objects.set(key, value); },
         delete: async (key: string) => { if (kind === "documents" && failStorageDelete) throw new Error("synthetic storage outage"); objects.delete(key); },
       };
     };
@@ -129,7 +131,7 @@ async function main() {
       AUDIT_QUEUE_NAME: auditQueue,
       SESSIONS: kv(), RULE_CACHE: kv(), DOCUMENTS: docs, EXPORTS: exports,
       COMPLIANCE_QUEUE: { send: async (event: ComplianceEvent) => { if (failUploadQueues && event.type.startsWith("document.")) throw Error("synthetic compliance send failure"); complianceMessages.push(event); } },
-      AUDIT_QUEUE: { send: async (event: AuditEvent) => { if (failUploadQueues && ["document.uploaded", "document.replaced"].includes(event.type)) throw Error("synthetic audit send failure"); auditMessages.push(event); } },
+      AUDIT_QUEUE: { send: async (event: AuditEvent) => { if ((failPacketAudit && event.type === "evidence_packet.generated") || (failUploadQueues && ["document.uploaded", "document.replaced"].includes(event.type))) throw Error("synthetic audit send failure"); auditMessages.push(event); } },
     } as unknown as Env;
     const request = (path: string, body?: object, token?: string, method = body ? "POST" : "GET") =>
       invoke(() => worker.fetch(new Request("http://localhost/api/v1" + path, {
@@ -292,6 +294,71 @@ async function main() {
     assert.equal(legacy.status, 201);
     assert.ok(!(await legacy.text()).includes(replacementRow.file_path));
     console.log(JSON.stringify({case:"receipt-visibility",timeline:true,packetJson:true,packetHtml:true,legacyExport:true,internalKeyHidden:true,otherBrokerageDenied:true}));
+    // Actual PG reservation + controlled object/queue failures for both packet kinds.
+    const originalArtifacts = new Map(exports.objects);
+    for (const path of ["/evidence-packets/loan/" + loan.id, "/evidence-packets/programs"]) {
+      const requestId = crypto.randomUUID();
+      const body = { requestId };
+      failPacketHtml = true;
+      assert.equal((await request(path, body, cedar)).status, 500);
+      const [attempt] = await sql`SELECT id, status, r2_key_json, r2_key_html FROM evidence_packets WHERE company_id=${companyIds[0]} AND request_id=${requestId}`;
+      assert.equal(attempt.status, "failed");
+      assert.equal(attempt.r2_key_json, null);
+      assert.equal(attempt.r2_key_html, null);
+      assert.equal([...exports.objects.keys()].some(k => k.includes(attempt.id)), false);
+      assert.equal((await request("/evidence-packets/" + attempt.id + "/download", undefined, cedar)).status, 404);
+      failPacketHtml = false;
+      // Force rollback after both writes, leaving exact reserved keys recoverable.
+      await sql.unsafe(`CREATE FUNCTION synthetic_fail_packet_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.event_type = 'evidence_packet.generated' THEN RAISE EXCEPTION 'synthetic receipt failure'; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER synthetic_fail_packet_receipt BEFORE INSERT ON event_outbox FOR EACH ROW EXECUTE FUNCTION synthetic_fail_packet_receipt();`);
+      assert.equal((await request(path, body, cedar)).status, 500);
+      assert.equal((await sql`SELECT status FROM evidence_packets WHERE id=${attempt.id}`)[0].status, "failed");
+      assert.equal([...exports.objects.keys()].filter(k => k.includes(attempt.id)).length, 2);
+      await sql.unsafe("DROP TRIGGER synthetic_fail_packet_receipt ON event_outbox; DROP FUNCTION synthetic_fail_packet_receipt();");
+      failPacketAudit = true;
+      const recoveredPacket = await request(path, body, cedar);
+      assert.equal(recoveredPacket.status, 201);
+      const first = await recoveredPacket.json() as any;
+      assert.equal(first.record.id, attempt.id);
+      failPacketAudit = false;
+      const exactBytes = new Map([...exports.objects].filter(([k]) => k.includes(attempt.id)));
+      // Same intent even after a lost response returns exact bytes and one receipt.
+      const repeated = await request(path, body, cedar);
+      assert.equal(repeated.status, 201);
+      assert.deepEqual((await repeated.json() as any).packet, first.packet);
+      const [receipt] = await sql`SELECT id, company_id, generated_by, status, generated_at FROM evidence_packets WHERE company_id=${companyIds[0]} AND request_id=${requestId}`;
+      assert.equal(receipt.id, attempt.id);
+      assert.equal(receipt.company_id, companyIds[0]);
+      assert.equal(receipt.status, "generated");
+      assert.ok(receipt.generated_at && receipt.generated_by);
+      assert.equal((await sql`SELECT count(*)::int n FROM event_outbox WHERE company_id=${companyIds[0]} AND aggregate_id=${attempt.id} AND event_type='evidence_packet.generated' AND payload->>'actorUserId'=${receipt.generated_by}`)[0].n, 1);
+      assert.equal((await sql`SELECT count(*)::int n FROM evidence_packets WHERE company_id=${companyIds[0]} AND request_id=${requestId}`)[0].n, 1);
+      assert.deepEqual(new Map([...exports.objects].filter(([k]) => k.includes(attempt.id))), exactBytes);
+      for (const format of ["json", "html"]) {
+        const dl = "/evidence-packets/" + attempt.id + "/download?format=" + format;
+        const response = await request(dl, undefined, cedar);
+        assert.equal(response.status, 200);
+        assert.equal(await response.text(), [...exactBytes].find(([k]) => k.endsWith("." + format))![1]);
+        assert.equal((await request(dl, undefined, elm)).status, 404);
+      }
+      const different = path.includes("/loan/") ? { requestId, includeDocuments: false } : { requestId, includeEvidence: false };
+      assert.equal((await request(path, different, cedar)).status, 409);
+      assert.equal((await request("/evidence-packets/" + attempt.id, undefined, elm)).status, 404);
+      if (path.includes("/loan/")) assert.equal((await request(path, body, elm)).status, 404);
+      const details = await request("/evidence-packets/" + attempt.id, undefined, cedar);
+      assert.equal(details.status, 200);
+      assert.equal((await details.json() as any).packet.request_id, undefined);
+      const newRequest = { requestId: crypto.randomUUID() };
+      const pair = await Promise.all([request(path, newRequest, cedar), request(path, newRequest, cedar)]);
+      assert.deepEqual(pair.map(r => r.status), [201, 201]);
+      const newPackets = await Promise.all(pair.map(r => r.json() as Promise<any>));
+      assert.notEqual(newPackets[0].record.id, attempt.id);
+      assert.equal(newPackets[0].record.id, newPackets[1].record.id);
+      assert.deepEqual(newPackets[0].packet, newPackets[1].packet);
+      console.log(JSON.stringify({case:"packet-recovery",kind:path.includes("/loan/")?"loan":"program",partialCleaned:true,receiptRollbackTracked:true,queueFailureRecovered:true,exactBytes:true,oneTenantReceipt:true,otherBrokerageDenied:true,newIntentDistinct:true}));
+    }
+    for (const [key, value] of originalArtifacts) assert.equal(exports.objects.get(key), value);
     // Failure after the object put leaves a durable, pending receipt. Same
     // operation resumes at the exact key, never creating a second object.
     const intent = crypto.randomUUID();

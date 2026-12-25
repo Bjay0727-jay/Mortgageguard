@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { api, saveBlob } from "@/lib/api";
 import { useCapabilities } from "@/lib/capabilities";
@@ -247,6 +247,9 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
   const [type, setType] = useState<PacketType>(initialType);
   const [form, setForm] = useState<GenerateForm>({ jurisdiction: "TX", loanId: initialLoanId });
   const [generating, setGenerating] = useState(false);
+  const pending = useRef<{ path: string; body: Record<string, unknown> } | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const busy = useRef(false);
   const fields = packetTypeFields(type);
   const selectedLoan = loans.find((item) => item.id === form.loanId);
   const awaitingLinkedLoan = Boolean(initialLoanId && form.loanId === initialLoanId && !selectedLoan);
@@ -257,17 +260,26 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
   }
 
   async function generate() {
-    if (!ready || generating) return;
+    if ((!ready && !pending.current) || busy.current) return;
+    busy.current = true;
     setGenerating(true);
     onError("");
     try {
-      const { path, body } = buildGenerateRequest(type, form);
+      if (!pending.current) {
+        const request = buildGenerateRequest(type, form);
+        pending.current = { path: request.path, body: { ...request.body, requestId: crypto.randomUUID() } };
+      }
+      const { path, body } = pending.current;
       const res = await api.post<{ record?: GeneratedRecord; packet: { title: string; summary: PacketSummary } }>(path, body);
+      pending.current = null;
+      setUnconfirmed(false);
       onGenerated(res.record?.id ? { ...res.record, summary: res.packet.summary } : null);
       toast({ variant: res.packet.summary.blockerCount > 0 ? "error" : "success", title: "Packet generated", description: `${res.packet.title} — ${res.packet.summary.status} (${res.packet.summary.blockerCount} blockers, ${res.packet.summary.warningCount} warnings).` });
     } catch (e: any) {
+      setUnconfirmed(true);
       onError(`Could not confirm a new packet. Any last confirmed packet is unchanged. ${e.message || ""}`.trim());
     } finally {
+      busy.current = false;
       setGenerating(false);
     }
   }
@@ -280,6 +292,7 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
           Working evidence summary for one loan. It contains borrower details, not copies of the original loan documents.
         </p>
       )}
+      <fieldset disabled={generating || unconfirmed} className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-2">
         <Select label="Packet type" value={type} onChange={(e) => setType(e.target.value as PacketType)}>
           {PACKET_TYPES.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
@@ -321,9 +334,15 @@ function GeneratePanel({ loans, loanListState, loanLinkState, initialType, initi
         {fields.includeReceipts && <Toggle label="Include receipts" checked={form.includeReceipts !== false} onChange={(v) => set("includeReceipts", v)} />}
         {fields.includeRecommendedPrograms && <Toggle label="Include recommended programs" checked={!!form.includeRecommendedPrograms} onChange={(v) => set("includeRecommendedPrograms", v)} />}
       </div>
-      <div>
-        <Button onClick={generate} loading={generating} disabled={!ready}>Generate packet</Button>
+      </fieldset>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button onClick={generate} loading={generating} disabled={!ready && !unconfirmed}>{unconfirmed ? "Retry same packet" : "Generate packet"}</Button>
+        {unconfirmed && <Button variant="secondary" disabled={generating} onClick={() => {
+          pending.current = null; setUnconfirmed(false);
+          onError("Previous packet outcome remains unconfirmed. Check packet history before generating another.");
+        }}>Prepare different packet</Button>}
       </div>
+      {unconfirmed && <p role="status" className="text-sm text-[var(--gray-600)]">Retry uses the original request and does not create another confirmed packet.</p>}
     </Card>
   );
 }

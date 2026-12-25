@@ -589,6 +589,8 @@ CREATE TABLE IF NOT EXISTS evidence_packets (
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+ALTER TABLE evidence_packets ADD COLUMN IF NOT EXISTS request_id UUID;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_evidence_packets_request ON evidence_packets(company_id, generated_by, request_id);
 CREATE INDEX IF NOT EXISTS idx_evidence_packets_company ON evidence_packets(company_id);
 CREATE INDEX IF NOT EXISTS idx_evidence_packets_type ON evidence_packets(company_id, packet_type);
 

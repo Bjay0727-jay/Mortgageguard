@@ -183,9 +183,28 @@ export async function runSyntheticBrowser(fixture: Fixture): Promise<void> {
       },
       body: route.request().method() === "OPTIONS" ? undefined : '{"error":"Synthetic packet history is unavailable"}',
     }));
-    const generated = page.waitForResponse((r) => r.url() === packetPath && r.request().method() === "POST");
+    const packetAttempts: Array<{ id: string; requestId: string }> = [];
+    await page.route(packetPath, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const result = await route.fetch();
+      assert.equal(result.status(), 201);
+      const { record } = await result.json();
+      packetAttempts.push({ id: record.id, requestId: route.request().postDataJSON().requestId });
+      if (packetAttempts.length === 1) {
+        await route.fulfill({ response: result, status: 503, body: '{"error":"Synthetic lost packet response"}' });
+      } else {
+        await route.fulfill({ response: result });
+      }
+    });
     await page.getByRole("button", { name: "Generate packet", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Synthetic lost packet response" }).waitFor();
+    const generated = page.waitForResponse((r) => r.url() === packetPath && r.request().method() === "POST");
+    await page.getByRole("button", { name: "Retry same packet", exact: true }).click();
     const generatedResponse = await generated;
+    assert.equal(packetAttempts.length, 2);
+    assert.deepEqual(packetAttempts[0], packetAttempts[1]);
+    await page.unroute(packetPath);
+    console.log("PASS: browser packet response loss replayed the same intent and returned the same packet ID.");
     assert.equal(generatedResponse.status(), 201);
     assert.equal(generatedResponse.request().postDataJSON().includeDocuments, false);
     const { record, packet } = await generatedResponse.json() as { record: { id: string }; packet: { summary: { status: string; blockerCount: number; warningCount: number } } };
